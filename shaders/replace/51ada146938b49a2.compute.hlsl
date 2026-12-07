@@ -1,14 +1,15 @@
-#ifdef LARP_NO_RT
+﻿#ifdef LARP_NO_RT
 // No-RT fallback: inline ray queries replaced by stubs that always report a miss (GPU without DXR 1.1).
 struct NoRtAS { uint unused; };
 template<uint QueryFlags> struct NoRtQuery {
-    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) {}
+    float tmax;
+    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) { tmax = ray.TMax; }
     bool Proceed() { return false; }
     void Abort() {}
     void CommitNonOpaqueTriangleHit() {}
     uint CommittedStatus() { return 0u; }
     uint CandidateType() { return 0u; }
-    float CommittedRayT() { return 0.0f; }
+    float CommittedRayT() { return tmax; }
     bool CommittedTriangleFrontFace() { return false; }
     float2 CommittedTriangleBarycentrics() { return float2(0.0f, 0.0f); }
     float2 CandidateTriangleBarycentrics() { return float2(0.0f, 0.0f); }
@@ -45,13 +46,13 @@ template<uint QueryFlags> struct NoRtQuery {
 // The reading of the sites:
 //
 // # Query sites: 51ada146938b49a2 (RaytraceShadows_Shared) [V unless marked]
-// Offsets are the console program's. Branch targets are offset + 4 + 4 · simm16. Wave32, 32-bit node
+// Offsets are the console program's. Branch targets are offset + 4 + 4 Â· simm16. Wave32, 32-bit node
 // tests (top level walked by the wave, bottom level per lane), three sites, no candidate body. Accepted:
 // `RT-HOST 51ada146938b49a2: 3 sites as host ray queries, in place of the walks`.
 //
 // ## The program
 // Per thread one shadow ray: origin v4-v6, direction v8-v10 = -(CB +0x110) of the constant buffer at table +0 (0x5f8-0x614),
-// the same in every lane; t max the input SGPR s8 as a float (0x5ec) [I: a root constant]; t min v7 = 0.01 · v7
+// the same in every lane; t max the input SGPR s8 as a float (0x5ec) [I: a root constant]; t min v7 = 0.01 Â· v7
 // (0x5e4), written by no walk. The lanes with v13 == -1 (v9 < 1.0, 0x5a0) and either v8 == -1 or s9 == 0 run no
 // walk (0x5ac-0x5d0). The input SGPR s9 (0x5b0, 0x5bc, 0x5f0, 0x61c) chooses:
 // - s9 != 0: site 1 against the first structure; then, on its lanes with no committed triangle (v14 == 0, 0x121c)

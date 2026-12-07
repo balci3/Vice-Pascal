@@ -1,13 +1,14 @@
-#ifdef LARP_NO_RT
+﻿#ifdef LARP_NO_RT
 // No-RT fallback: inline ray queries replaced by stubs that always report a miss (GPU without DXR 1.1).
 struct NoRtAS { uint unused; };
 template<uint QueryFlags> struct NoRtQuery {
-    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) {}
+    float tmax;
+    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) { tmax = ray.TMax; }
     bool Proceed() { return false; }
     void Abort() {}
     void CommitNonOpaqueTriangleHit() {}
     uint CommittedStatus() { return 0u; }
-    float CommittedRayT() { return 0.0f; }
+    float CommittedRayT() { return tmax; }
     bool CommittedTriangleFrontFace() { return false; }
     float2 CommittedTriangleBarycentrics() { return float2(0.0f, 0.0f); }
     uint CommittedInstanceContributionToHitGroupIndex() { return 0u; }
@@ -110,7 +111,7 @@ template<uint QueryFlags> struct NoRtQuery {
 // The reading of the sites:
 //
 // # Query sites: 9ac4b1d124bf5473 (ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning) [V unless marked]
-// Offsets are the console program's. Branch targets are offset + 4 + 4 · simm16. Wave32, 64-bit form,
+// Offsets are the console program's. Branch targets are offset + 4 + 4 Â· simm16. Wave32, 64-bit form,
 // 3 node tests, 3 sites, each with a candidate body: site 1 record-driven, sites 2-3 face-driven. f22a76fcb967ee59
 // without its far structure: its site 1 (+0x20 outside the sphere) and site 3
 // (+0x20 again) are gone, and with them the sphere; its site 2 is this site 1, its sites 4-5 are these sites 2-3.
@@ -141,7 +142,7 @@ template<uint QueryFlags> struct NoRtQuery {
 // | X; EXEC from | 0x1430; s21 (0x8b0) | 0x2030; s23 (0x17f8) | 0x2980; s21 (0x21e0) |
 // | Node test | 0xb7c | 0x1ab8 | 0x246c |
 // | t max; origin; direction | v27; v36 v38 v45; v26 v35 v39 | v26; v33 v35 v42; v32 v34 v37 | v28; v35 v37 v44; v34 v36 v39 |
-// | Set before E | v27 (0x860); P + 1e-4 · dir (0x7bc-0x7d8, 0x854-0x8a0); dir v7-v9 (0x86c-0x884) | 10000.0 (0x17a0); P (0x17d8-0x17e0); dir (0x17cc-0x17d4) | 10000.0 (0x2188); P (0x21c0-0x21c8); dir (0x21b4-0x21bc) |
+// | Set before E | v27 (0x860); P + 1e-4 Â· dir (0x7bc-0x7d8, 0x854-0x8a0); dir v7-v9 (0x86c-0x884) | 10000.0 (0x17a0); P (0x17d8-0x17e0); dir (0x17cc-0x17d4) | 10000.0 (0x2188); P (0x21c0-0x21c8); dir (0x21b4-0x21bc) |
 // | Triangle test: t < 0, culled, t >= t max reject | 0xf04, 0xef4, 0xf14 | 0x1e34, 0x1e24, 0x1e44 | 0x27ac, 0x27a0, 0x27bc |
 // | t min | 0 | 0 | 0 |
 // | Mask (instance +48) | & 0xda000000 != 0 (0xce4): 0xda | > 0xffffff (0x1c1c): 0xff | 0x25ac: 0xff |

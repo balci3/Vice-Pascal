@@ -1,14 +1,15 @@
-#ifdef LARP_NO_RT
+﻿#ifdef LARP_NO_RT
 // No-RT fallback: inline ray queries replaced by stubs that always report a miss (GPU without DXR 1.1).
 struct NoRtAS { uint unused; };
 template<uint QueryFlags> struct NoRtQuery {
-    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) {}
+    float tmax;
+    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) { tmax = ray.TMax; }
     bool Proceed() { return false; }
     void Abort() {}
     void CommitNonOpaqueTriangleHit() {}
     uint CommittedStatus() { return 0u; }
     uint CandidateType() { return 0u; }
-    float CommittedRayT() { return 0.0f; }
+    float CommittedRayT() { return tmax; }
     bool CommittedTriangleFrontFace() { return false; }
     float2 CommittedTriangleBarycentrics() { return float2(0.0f, 0.0f); }
     float2 CandidateTriangleBarycentrics() { return float2(0.0f, 0.0f); }
@@ -122,7 +123,7 @@ void comp_main()
     // read 2036-2051, and on the console nothing but the walk's bottom-level ring (depth 7, lanes
     // 28-31) ever wrote those bytes. With the walk gone they hold f16 +infinity (0x7C00): a
     // neighbour infinitely far, which the fill's depth test (|1 - d / |n|| <= 0.025) never takes
-    // for a finite d (an infinite d gives 0 · inf, NaN, which the test passes), so such a pixel
+    // for a finite d (an infinite d gives 0 Â· inf, NaN, which the test passes), so such a pixel
     // is filled from its neighbours inside the tile only.
     // Every lane writes them, so each lane's own later reads follow its own writes.
     _67[509u] = 0x7C007C00u;

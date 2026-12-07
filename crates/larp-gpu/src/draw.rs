@@ -5081,9 +5081,9 @@ impl State {
     }
 
     /// Emulates a mesh dispatch (direct or indirect) using the unified sub-allocated ring:
-    /// - `Direct(x)`: runs compute immediately on a disjoint slice and queues the pass-through
-    ///   graphics draw in `self.mesh_batch` (flushed behind 1 batch barrier).
-    /// - `Indirect`: flushes any pending batch, isolates full-ring reset, runs CS -> barrier -> draw.
+    /// both runs the compute immediately on a disjoint slice (the indirect one sized by an
+    /// assumed group budget) and queues the pass-through graphics draw in `self.mesh_batch`
+    /// (flushed behind 1 batch barrier).
     fn run_mesh_emul(&mut self, list: &HostList, p: &HostPipeline, run: MeshEmulRun<'_>) -> bool {
         if self.target_views.is_empty()
             && self.depth_view.is_some_and(|d| skip_half_shadow_dsv(d.resource))
@@ -5092,7 +5092,6 @@ impl State {
         }
         let Some(emul) = p.mesh_emul.as_deref() else { return false };
         let Some(ring) = crate::mesh_emul::MeshEmulRing::ring() else { return false };
-        let Some(draw_sig) = host_signature(1, 20) else { return false };
 
         match run {
             MeshEmulRun::Direct(0) => true,
@@ -5166,11 +5165,31 @@ impl State {
                 true
             }
             MeshEmulRun::Indirect { sig, max, bounded, at, counter } => {
-                self.flush_mesh_batch(list);
-                let slice = ring.alloc_indirect(&mut self.mesh_cursor, emul.vertex_stride);
-                ring.record_slot0_reset(list);
-                self.mesh_epoch_ready = true;
-                self.mesh_ring_needs_uav_barrier = false;
+                if !self.mesh_batch.is_empty() && self.host_heaps != self.heaps {
+                    self.flush_mesh_batch(list);
+                }
+                // The record group counts live in GPU-side records, so the
+                // slice is sized by an assumed budget per record (the emul
+                // compute clamps its writes to it and drops what does not
+                // fit); an oversized request clamps to the ring and wraps,
+                // isolating as the full-ring slice it then is.
+                let groups = crate::mesh_emul::indirect_groups().saturating_mul(max.max(1));
+                let slice = ring.alloc_direct(
+                    &mut self.mesh_cursor,
+                    groups,
+                    emul.max_vertices,
+                    emul.max_primitives,
+                    emul.vertex_stride,
+                );
+                if !self.mesh_epoch_ready || slice.wrapped {
+                    self.flush_mesh_batch(list);
+                    ring.record_epoch_reset(list);
+                    self.mesh_epoch_ready = true;
+                    self.mesh_ring_needs_uav_barrier = false;
+                } else if self.mesh_ring_needs_uav_barrier {
+                    ring.barrier_batch_resume(list);
+                    self.mesh_ring_needs_uav_barrier = false;
+                }
 
                 self.mesh_compute_uses_graphics_roots = true;
                 self.mesh_emul_bind = Some(MeshEmulBind {
@@ -5188,7 +5207,9 @@ impl State {
                     return false;
                 }
 
-                // SAFETY: an open list with the emulated compute pipeline and root arguments bound.
+                // SAFETY: an open list with the emulated compute pipeline and root
+                // arguments bound; the title's records are dispatches of it (the
+                // host signature was made for them, `execute_indirect`).
                 unsafe {
                     list.list.ExecuteIndirect(
                         sig,
@@ -5199,50 +5220,35 @@ impl State {
                         counter.map_or(0, |(_, off)| off),
                     );
                 }
-                ring.barrier_batch_after(list);
-                self.mesh_ring_needs_uav_barrier = true;
 
-                if !self.bind(list, p, false) {
+                // The pass-through draw joins the batch: its slice is disjoint
+                // from the other draws' and its slot was reset with the epoch.
+                let Some(mut args) = self.capture_mesh_graphics_bind(list, p) else {
                     return false;
-                }
-                // SAFETY: an open list; `vertex_uav` lives as long as the process and param 0 is the VS SRV.
-                unsafe { self.sent.set(list, false, emul.draw_verts_param, Arg::Srv, slice.vertex_gpu) };
-                let ib_view = ring.index_buffer_view(&slice);
-                let need_topology = !self.topology_set || self.topology != 4;
-                // SAFETY: an open list; `index_uav` lives as long as the process and `4` is `D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST`.
-                unsafe {
-                    if need_topology {
-                        list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
-                    }
-                    list.list.IASetIndexBuffer(Some(&ib_view));
-                }
-                self.input_index = None;
-                self.targets_used(list);
-                #[cfg(feature = "diagnostics")]
-                {
-                    use std::hash::{Hash, Hasher};
-                    let mut key = std::collections::hash_map::DefaultHasher::new();
-                    (&self.target_handles, self.depth_handle).hash(&mut key);
-                    crate::barriers::drawn(list, key.finish());
-                }
-                // SAFETY: an open list with the pass-through graphics pipeline, index buffer, and args bound.
-                unsafe {
-                    list.list.ExecuteIndirect(
-                        &draw_sig,
-                        1,
-                        ring.args_uav(),
-                        slice.args_offset,
-                        None,
-                        0,
-                    );
-                }
-                if self.topology_set && need_topology {
-                    let host_topo = host_topology(self.topology);
-                    // SAFETY: an open list.
-                    unsafe {
-                        list.list
-                            .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host_topo as i32))
-                    };
+                };
+                args.push(DeferredArg::View {
+                    param: emul.draw_verts_param,
+                    kind: Arg::Srv,
+                    value: slice.vertex_gpu,
+                });
+                list.used_pipeline(&p.name);
+                list.keep(&p.pso);
+                list.keep(&p.root);
+
+                self.mesh_batch.push(DeferredMeshDraw {
+                    pso: p.pso.clone(),
+                    root: p.root.clone(),
+                    args,
+                    slice,
+                    card_name: crate::cardzones::pipeline(p),
+                });
+
+                let ps_stores = p.stages.iter().any(|s| {
+                    let t = s.translated();
+                    t.stores || t.stores_images
+                });
+                if ps_stores || self.mesh_batch.len() >= MESH_BATCH_MAX {
+                    self.flush_mesh_batch(list);
                 }
                 true
             }
@@ -7044,7 +7050,6 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
-        self.flush_mesh_batch(list);
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -7126,6 +7131,13 @@ impl State {
             why("no host signature");
             return false;
         };
+        // An emulated mesh execution batches with the draws around it
+        // (`run_mesh_emul` flushes on a wrap, a heap change or a store);
+        // anything else flushes the pending batch before the argument clamp
+        // below records work of its own.
+        if !emul_mesh {
+            self.flush_mesh_batch(list);
+        }
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:

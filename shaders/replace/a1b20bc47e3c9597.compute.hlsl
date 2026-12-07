@@ -1,14 +1,15 @@
-#ifdef LARP_NO_RT
+﻿#ifdef LARP_NO_RT
 // No-RT fallback: inline ray queries replaced by stubs that always report a miss (GPU without DXR 1.1).
 struct NoRtAS { uint unused; };
 template<uint QueryFlags> struct NoRtQuery {
-    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) {}
+    float tmax;
+    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) { tmax = ray.TMax; }
     bool Proceed() { return false; }
     void Abort() {}
     void CommitNonOpaqueTriangleHit() {}
     uint CommittedStatus() { return 0u; }
     uint CandidateType() { return 0u; }
-    float CommittedRayT() { return 0.0f; }
+    float CommittedRayT() { return tmax; }
     bool CommittedTriangleFrontFace() { return false; }
     float2 CommittedTriangleBarycentrics() { return float2(0.0f, 0.0f); }
     float2 CandidateTriangleBarycentrics() { return float2(0.0f, 0.0f); }
@@ -185,7 +186,7 @@ bool candidate_commits(float _3595, uint _3656, uint _3759, uint _3838, float3 r
     }
     else
     {
-        // The alpha test at the world hit position origin + t · direction.
+        // The alpha test at the world hit position origin + t Â· direction.
         precise float _3800 = _927 * _3595;
         precise float _3801 = _3800 + _1100;
         precise float _3802 = _939 * _3595;

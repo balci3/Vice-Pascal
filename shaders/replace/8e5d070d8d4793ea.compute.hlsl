@@ -1,14 +1,15 @@
-#ifdef LARP_NO_RT
+﻿#ifdef LARP_NO_RT
 // No-RT fallback: inline ray queries replaced by stubs that always report a miss (GPU without DXR 1.1).
 struct NoRtAS { uint unused; };
 template<uint QueryFlags> struct NoRtQuery {
-    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) {}
+    float tmax;
+    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) { tmax = ray.TMax; }
     bool Proceed() { return false; }
     void Abort() {}
     void CommitNonOpaqueTriangleHit() {}
     uint CommittedStatus() { return 0u; }
     uint CandidateType() { return 0u; }
-    float CommittedRayT() { return 0.0f; }
+    float CommittedRayT() { return tmax; }
     bool CommittedTriangleFrontFace() { return false; }
     float2 CommittedTriangleBarycentrics() { return float2(0.0f, 0.0f); }
     float2 CandidateTriangleBarycentrics() { return float2(0.0f, 0.0f); }
@@ -197,7 +198,9 @@ RWByteAddressBuffer rt_instances1 : register(u249, space1);
 // The counters: from byte RT_COUNTS_AT, block b (0 site 1, 1 site 2, 2 sites 3 and 4, 3 sites 5
 // and 6) at dword 3b lanes at its position test, 3b + 1 lanes with positions, 3b + 2 normals of
 // length 0; dword 12 lanes at the facing test, 13 lanes passing it.
+#ifdef LARP_RT_COUNTS
 RWByteAddressBuffer rt_counts : register(u252, space1);
+#endif
 #define RT_NONE 4294967295u
 #define RT_COUNTS_AT 34000u
 // The pool address of triangle `primitive` of geometry `geometry` in the copy at `copy`, or
@@ -217,12 +220,14 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
 // Adds the active lanes where `lanes` holds to counter `i`, once a wave.
 void rt_count(uint i, bool lanes)
 {
+#ifdef LARP_RT_COUNTS
     uint n = WaveActiveCountBits(lanes);
     if (WaveIsFirstLane() && n != 0u)
     {
         uint was;
         rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
     }
+#endif
 }
 cbuffer _63_65 : register(b0, space0)
 {

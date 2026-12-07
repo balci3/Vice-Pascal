@@ -1,14 +1,15 @@
-#ifdef LARP_NO_RT
+﻿#ifdef LARP_NO_RT
 // No-RT fallback: inline ray queries replaced by stubs that always report a miss (GPU without DXR 1.1).
 struct NoRtAS { uint unused; };
 template<uint QueryFlags> struct NoRtQuery {
-    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) {}
+    float tmax;
+    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) { tmax = ray.TMax; }
     bool Proceed() { return false; }
     void Abort() {}
     void CommitNonOpaqueTriangleHit() {}
     uint CommittedStatus() { return 0u; }
     uint CandidateType() { return 0u; }
-    float CommittedRayT() { return 0.0f; }
+    float CommittedRayT() { return tmax; }
     bool CommittedTriangleFrontFace() { return false; }
     float2 CommittedTriangleBarycentrics() { return float2(0.0f, 0.0f); }
     float2 CandidateTriangleBarycentrics() { return float2(0.0f, 0.0f); }
@@ -60,7 +61,7 @@ template<uint QueryFlags> struct NoRtQuery {
 // The reading of the sites:
 //
 // # Query sites: 3d121c93c7f9a057 (GatherAlphaVBuffer) [V unless marked]
-// Offsets are the console program's. Branch targets are offset + 4 + 4 · simm16. Wave32, 64-bit form,
+// Offsets are the console program's. Branch targets are offset + 4 + 4 Â· simm16. Wave32, 64-bit form,
 // two node tests, two sites. 36f04a4ed0ad1d9b's sites 2 and 4, both
 // against 36f0's second view; the far structure's sites are absent, so no pair. Each item below was read at this
 // program's addresses. Per thread a ray from a cell of the view's grid along one of 16 directions, t max a constant

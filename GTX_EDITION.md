@@ -12,8 +12,10 @@ Experimental fork of `larp` focused on bringing up **non-RT / non-Mesh-Shader GP
 ### 2. Software Mesh Shader Emulation Tuning (`crates/larp-gpu/src/mesh_emul.rs`, `draw.rs`)
 - Per-list `RingCursor` bump allocation (fixes neon/polygon geometry corruption).
 - Lowered `LOW_VRAM_BUDGET_BYTES` from `12 GiB` to `10 GiB` so 11 GB cards (GTX 1080 Ti) receive a **160 MiB** mesh emulation ring instead of 80 MiB.
-- Added `MeshEmulRing::record_slot0_reset` (48-byte reset instead of 384 KiB full epoch reset for `MeshEmulRun::Indirect`).
 - Increased `MESH_BATCH_MAX` from `256` to `512` to reduce UAV barrier flushes.
+- **Batched `MeshEmulRun::Indirect` draws:** indirect draws no longer isolate on the full ring with a per-draw slot-0 reset, ~9-11 barriers and an immediate draw each. They now take a bounded disjoint slice sized by an assumed per-record group budget (default **512 groups/record**, tunable via `LARP_MESH_EMUL_INDIRECT_GROUPS`; the emulated compute clamps its writes to the slice) and their pass-through draw joins the same deferred `mesh_batch` as direct draws: one epoch reset + one batch barrier amortized across the whole batch. Indirect executions with a large `MaxCommandCount` clamp to the full ring and isolate as before. The unconditional batch flush at `execute_indirect` entry now only runs for non-emulated kinds.
+- **No-RT miss contract fix (`shaders/replace`):** the no-rt stubs now return the ray's `TMax` as the committed `t` (the translated programs treat `t >= tmax` as a miss; `t = 0` made them take the hit path at distance 0). The diagnostic `rt_counts` UAV (`u252`) is gated behind `LARP_RT_COUNTS` so replacements match the title's interface on programs that do not declare it (five replacements were refused before).
+- **Launch env whitelist (`bin/launch.ps1` in the package):** `LARP_HALF_SHADOW`, `LARP_MESH_EMUL_INDIRECT_GROUPS`, `LARP_MESH_EMUL_RING_MB`, `LARP_DENORMALS`, `LARP_PRIORITY_BOOST`, `LARP_CARD_TIMES`, `LARP_SHADOW_LIFT`, `LARP_LEAVE_OUT` survive the launch-time clearing of `LARP_*` (they were silently dropped before).
 
 ### 3. Offline Pipeline Precompiler (`larp precompile`)
 - Added `larp precompile [--jobs N]` CLI subcommand (`crates/larp-gpu/src/pipeline/precompile.rs`) to pre-warm `cache/pipelines` ahead of launch.
@@ -28,11 +30,10 @@ Experimental fork of `larp` focused on bringing up **non-RT / non-Mesh-Shader GP
 - **NVIDIA Reflex Default Off (`reflex.rs`):** Defaults to `Off` (auto-enables when DLSS Frame Generation requires it).
 - **Optional Half-Rate Shadow Maps (`LARP_HALF_SHADOW=1`):** Updates square depth-only shadow maps every other frame (off by default).
 
-## Honest Benchmark & Limitations (GTX 1080 Ti, 720p + FSR Performance)
-- **Close-up / indoor scenes (~1,000–2,800 draws/frame):** `16–36 FPS` (`27–61 ms`).
-- **Medium scenes (~5,000 draws/frame):** `9–11 FPS` (`92–115 ms`).
-- **Open world (~8,000–12,000 draws/frame):** `2–7 FPS` (`140–475 ms`) — bottlenecked by software Mesh Shader emulation on Pascal (~20–25 ms per 1,000 draws).
-- **Visual caveats on non-RT GPUs:** Occasional white specular/reflection speckles on wet floors and glowing eye reflections due to missing hardware RT passes.
+## Honest Benchmark & Limitations (GTX 1080 Ti, 720p output, FSR ultra-performance internal 432x240)
+- **Cutscenes / indoor scenes (~2,000–5,000 draws/frame):** `20–44 FPS` (`23–50 ms`).
+- **Open world (~6,000–12,000 draws/frame):** `12–22 FPS` (`45–84 ms`) — after the indirect mesh-emul batching; still GPU-bound on Pascal.
+- **Remaining non-RT visual artifacts** (white floor speckles, backlight blowout in the bank, eye/glass glare, character blotches) trace to the screen-probe gather family running console BVH walks against structures nothing builds; tracked for v1.2.
 - **Hardware Mesh Shader + DXR 1.1 GPUs (RTX 20/30/40/50, RX 6000/7000+):** Bypass software mesh emulation and `no-rt` fallbacks automatically while benefiting from `larp precompile`, native swap chain, and thread/frame-pacing improvements.
 
 ## Build
