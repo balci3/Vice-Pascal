@@ -64,10 +64,12 @@ static uint _737;
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
+#ifndef LARP_NO_RT
 // The host top level of structure view 0 (the table at root parameter 1, +0x20: site 1).
 RaytracingAccelerationStructure scene0 : register(t248, space1);
 // The host top level of structure view 1 (the table at root parameter 1, +0x80: sites 2 and 3).
 RaytracingAccelerationStructure scene1 : register(t249, space1);
+#endif
 cbuffer _44_46 : register(b0, space0)
 {
     float4 _46_m0[4] : packoffset(c0);
@@ -961,6 +963,7 @@ void comp_main()
                             float rq_tmax = asfloat(_1460);
                             if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
+#ifndef LARP_NO_RT
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq1;
                                 rq1.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 218u, rq_ray);
@@ -1109,6 +1112,9 @@ void comp_main()
                                     rq1_instance_index = rq1.CommittedInstanceIndex();
                                     rq1_primitive = rq1.CommittedPrimitiveIndex();
                                 }
+#else
+                                _1443 = _1442; _1451 = _1450; _1455 = _1454; _1469 = _1468; _1471 = _1470; _1487 = _1486; _1491 = _1490;
+#endif
                             }
                         }
                         _12285 = false;
@@ -1867,6 +1873,7 @@ void comp_main()
                         float rq_tmax = asfloat(_4997);
                         if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                         {
+#ifndef LARP_NO_RT
                             RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                             RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq2;
                             rq2.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
@@ -1915,6 +1922,9 @@ void comp_main()
                                 _5006 = 1u;
                                 _4998 = asuint(rq2.CommittedRayT());
                             }
+#else
+                            _5000 = _4999;
+#endif
                         }
                     }
                     _12289 = false;
@@ -2262,6 +2272,7 @@ void comp_main()
                             float rq_tmax = asfloat(_7487);
                             if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
+#ifndef LARP_NO_RT
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                                 RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq3;
                                 rq3.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
@@ -2310,6 +2321,9 @@ void comp_main()
                                     _7496 = 1u;
                                     _7488 = asuint(rq3.CommittedRayT());
                                 }
+#else
+                                _7490 = _7489;
+#endif
                             }
                         }
                         _12291 = false;

@@ -75,6 +75,9 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// Mesh emulation pass-through VS DXIL and vertex stride in bytes.
+    pub mesh_emul_vs: Vec<u8>,
+    pub mesh_vertex_stride: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -251,6 +254,16 @@ impl Readers {
         }
         r
     }
+}
+
+struct MeshEmulState {
+    layout: super::mesh_vs::MeshVertexLayout,
+    base_vert_lds: u32,
+    base_vertex: Option<V>,
+    max_indices: Option<V>,
+    verts_h: Option<V>,
+    indices_h: Option<V>,
+    args_h: Option<V>,
 }
 
 struct Lower<'a> {
@@ -484,6 +497,8 @@ struct Lower<'a> {
     /// the one in force at the instruction being lowered ([`round16`]).
     round16: Vec<Option<u8>>,
     mode16: Option<u8>,
+    /// Mesh emulation state when lowering a mesh shader to compute.
+    mesh_emul: Option<MeshEmulState>,
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
@@ -1980,6 +1995,35 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the host GPU supports `SV_Barycentrics` and `attributeAtVertex`
+/// (`D3D12_OPTIONS3.BarycentricsSupported`). Defaults to `true` so standalone
+/// translation and RTX/RDNA2 hosts keep native barycentrics.
+static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Records whether the host GPU supports `SV_Barycentrics` / `attributeAtVertex`.
+pub fn set_host_barycentrics(supported: bool) {
+    HOST_BARYCENTRICS.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether lowering may emit `SV_Barycentrics` / `attributeAtVertex` (`flags::BARYCENTRICS`).
+pub fn host_supports_barycentrics() -> bool {
+    HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether mesh shaders should be lowered to compute shaders + a pass-through VS
+/// for GPUs without hardware mesh shader support. Defaults to `false`.
+static HOST_EMULATES_MESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Configures whether mesh shaders lower into compute + pass-through VS emulation.
+pub fn set_host_emulates_mesh(enabled: bool) {
+    HOST_EMULATES_MESH.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether mesh shaders are currently lowered via compute emulation.
+pub fn host_emulates_mesh() -> bool {
+    HOST_EMULATES_MESH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2402,6 +2446,9 @@ impl<'a> Lower<'a> {
         }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
+        if s.pixel && !host_supports_barycentrics() {
+            s.inputs.retain(|e| e.kind != 28);
+        }
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
         if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
@@ -2618,6 +2665,7 @@ impl<'a> Lower<'a> {
             }
         }
         let mut no_barrier = HashSet::new();
+        let mut mesh_emul = None;
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
@@ -2627,6 +2675,20 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
+            if host_emulates_mesh() {
+                let layout = super::mesh_vs::MeshVertexLayout::from_outputs(&s.outputs);
+                let base_vert_lds = s.lds_dwords;
+                s.lds_dwords += 1;
+                mesh_emul = Some(MeshEmulState {
+                    layout,
+                    base_vert_lds,
+                    base_vertex: None,
+                    max_indices: None,
+                    verts_h: None,
+                    indices_h: None,
+                    args_h: None,
+                });
+            }
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -2825,6 +2887,7 @@ impl<'a> Lower<'a> {
             live_guards: HashMap::new(),
             round16: round16(p),
             mode16: Some(0),
+            mesh_emul,
             ray_queries: HashMap::new(),
         }
     }
@@ -3536,6 +3599,18 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
+        let (mesh_emul_vs, mesh_vertex_stride) = if let Some(emul) = self.mesh_emul.take() {
+            let vs = super::mesh_vs::build(&self.s.outputs, &self.s.prims, &emul.layout)
+                .map_err(|_| unsupported(0, "mesh emulation pass-through vertex shader"))?;
+            let stride = emul.layout.stride_bytes();
+            self.s.mesh = None;
+            self.s.inputs.clear();
+            self.s.outputs.clear();
+            self.s.prims.clear();
+            (vs, stride)
+        } else {
+            (Vec::new(), 0)
+        };
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -3561,6 +3636,8 @@ impl<'a> Lower<'a> {
             dxil,
             user_data,
             samplers: self.samplers,
+            mesh_emul_vs,
+            mesh_vertex_stride,
         })
     }
 
@@ -3844,6 +3921,10 @@ impl<'a> Lower<'a> {
     /// shortcut: triangles only; on lines and points the console's i and j
     /// are not checked against the host's weights.
     fn barycentric(&mut self, kind: Barycentric, index: u8) -> Val {
+        if !host_supports_barycentrics() {
+            const CENTROID_BARYCENTRIC_BITS: u32 = (1.0f32 / 3.0f32).to_bits();
+            return Val::I32(self.s.m.i32(CENTROID_BARYCENTRIC_BITS));
+        }
         let Some(mode) = interp_mode(kind) else {
             return Val::Missing("pull-model barycentrics");
         };
@@ -6055,6 +6136,65 @@ impl<'a> Lower<'a> {
         }
         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
+        }
+        if let Some(base_vert_lds) = self.mesh_emul.as_ref().map(|e| e.base_vert_lds) {
+            let written_verts = mesh.max_vertices.min(threads).max(1);
+            let max_verts = self.host_word(
+                RootType::Other(super::shader::USER_MESH_MAX_VERTS),
+                0,
+                0,
+            );
+            let max_indices = self.host_word(
+                RootType::Other(super::shader::USER_MESH_MAX_INDICES),
+                0,
+                0,
+            );
+            let verts_h = self.s.root_uav_handle(super::shader::SLOT_MESH_VERTS);
+            let indices_h = self.s.root_uav_handle(super::shader::SLOT_MESH_INDICES);
+            let args_h = self.s.root_uav_handle(super::shader::SLOT_MESH_ARGS);
+            let counters_h = self.s.root_uav_handle(super::shader::SLOT_MESH_COUNTERS);
+            let flat = self.mesh_thread();
+            let zero = self.s.m.i32(0);
+            let is_zero = self.s.m.cmp(self.cur, pred::EQ, flat, zero);
+            let at = self.begin_guarded(Some(is_zero));
+            {
+                let c = self.cur;
+                let iu = self.s.m.undef(self.s.t.i32);
+                let add_op = self.s.m.i32(0);
+                let count = self.s.m.i32(written_verts);
+                let old_v = self.s.op(
+                    c,
+                    "atomicBinOp.i32",
+                    Attr::NoUnwind,
+                    self.s.t.i32,
+                    78,
+                    &[counters_h, add_op, zero, iu, iu, count],
+                );
+                let end_v = self.s.m.bin(c, Bin::Add, old_v, count);
+                let no_wrap = self.s.m.cmp(c, pred::IUGE, end_v, old_v);
+                let in_cap = self.s.m.cmp(c, pred::IULE, end_v, max_verts);
+                let fits = self.s.m.bin(c, Bin::And, no_wrap, in_cap);
+                let sentinel = self.s.m.i32(u32::MAX);
+                let chosen = self.s.m.select(c, fits, old_v, sentinel);
+                let lds = self.s.lds();
+                let k = self.s.m.i32(base_vert_lds);
+                let ptr = self.s.m.element(c, lds, k);
+                self.s.m.store(c, ptr, chosen);
+            }
+            self.end_guarded(at, &[]);
+            let c2 = self.cur;
+            self.group_sync(c2);
+            let lds = self.s.lds();
+            let k = self.s.m.i32(base_vert_lds);
+            let ptr = self.s.m.element(c2, lds, k);
+            let base_v = self.s.m.load(c2, ptr);
+            let emul = self.mesh_emul.as_mut().expect("checked");
+            emul.base_vertex = Some(base_v);
+            emul.max_indices = Some(max_indices);
+            emul.verts_h = Some(verts_h);
+            emul.indices_h = Some(indices_h);
+            emul.args_h = Some(args_h);
+            return Ok(());
         }
         // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
         // writes only vertex n and primitive n, so maxima past the lanes are
@@ -12388,6 +12528,9 @@ impl<'a> Lower<'a> {
     /// interpolation with computed barycentrics, or P10 or P20): then its
     /// element is declared constant and read with `attributeAtVertex`.
     fn per_vertex(&self, row: u8) -> bool {
+        if !host_supports_barycentrics() {
+            return false;
+        }
         self.x.io.interps.iter().any(|(_, i)| match *i {
             Interp::Weighted { attribute } => attribute.row == row,
             Interp::Vertex { attribute, vertex } => {
@@ -12410,6 +12553,42 @@ impl<'a> Lower<'a> {
 
     /// Channel `ch` of input row `row` evaluated as `eval` says, as raw bits.
     fn eval_channel(&mut self, row: u8, ch: u8, eval: Eval) -> Result<V, Why> {
+        if !host_supports_barycentrics()
+            && let Eval::Weights { p0, .. } = eval
+        {
+            if !p0 {
+                return Ok(self.s.m.i32(0));
+            }
+            let (id, col) = self
+                .find_input(row, ch)
+                .ok_or("an input the signature lacks")?;
+            let mode = self
+                .x
+                .io
+                .interps
+                .iter()
+                .find_map(|(_, i)| match *i {
+                    Interp::Interpolated {
+                        attribute,
+                        barycentric,
+                        ..
+                    } if attribute.row == row => interp_mode(barycentric),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    let e = &self.s.inputs[id];
+                    if e.usage != 0 { e.interp } else { 2 }
+                });
+            let e = &mut self.s.inputs[id];
+            if e.interp != mode && e.usage != 0 {
+                return Err("one input interpolated two ways");
+            }
+            e.interp = mode;
+            return match self.load_any_input(id, col) {
+                Val::I32(x) => Ok(x),
+                _ => Err("an input"),
+            };
+        }
         let (id, col) = self
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
@@ -14050,6 +14229,78 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        if mesh
+            && let Some((base_v, verts_h, stride_bytes)) = self.mesh_emul.as_ref().map(|e| {
+                (
+                    e.base_vertex.expect("mesh prologue sets base_vertex"),
+                    e.verts_h.expect("mesh prologue sets verts_h"),
+                    e.layout.stride_bytes(),
+                )
+            })
+        {
+            if primitive {
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
+            let flat = self.mesh_thread();
+            let sentinel = self.s.m.i32(u32::MAX);
+            let valid_base = self.s.m.cmp(self.cur, pred::NE, base_v, sentinel);
+            let emul_at = self.begin_guarded(Some(valid_base));
+            let c = self.cur;
+            let v_idx = self.s.m.bin(c, Bin::Add, base_v, flat);
+            let stride = self.s.m.i32(stride_bytes);
+            let v_base = self.s.m.bin(c, Bin::Mul, v_idx, stride);
+            let iu = self.s.m.undef(self.s.t.i32);
+            let align_4 = self.s.m.i32(4);
+            let void = self.s.t.void;
+            let mut prepared: Vec<(u32, V)> = Vec::with_capacity(stores.len());
+            for (id, col, value, half) in stores {
+                let mut x = self.i32_of(value)?;
+                if let Some(high) = half {
+                    let c = self.cur;
+                    if high {
+                        let k16 = self.s.m.i32(16);
+                        x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    }
+                    let f32t = self.s.t.f32;
+                    let f = self
+                        .s
+                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    x = self.as_int(f);
+                }
+                let el = &mut elements(self, primitive)[id];
+                el.usage |= 1 << col;
+                let dword = self
+                    .mesh_emul
+                    .as_ref()
+                    .expect("checked")
+                    .layout
+                    .dword_of(id, col);
+                prepared.push((dword, x));
+            }
+            for (base_dword, vals, count) in group_contiguous_dwords(prepared, iu) {
+                let byte_off = if base_dword == 0 {
+                    v_base
+                } else {
+                    let field_off = self.s.m.i32(base_dword * 4);
+                    self.s.m.bin(self.cur, Bin::Add, v_base, field_off)
+                };
+                let mask = self.s.m.i8((1u8 << count) - 1);
+                self.s.op(
+                    self.cur,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    140,
+                    &[
+                        verts_h, byte_off, iu, vals[0], vals[1], vals[2], vals[3], mask, align_4,
+                    ],
+                );
+            }
+            self.end_guarded(emul_at, &[]);
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -14144,6 +14395,127 @@ impl<'a> Lower<'a> {
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
             *slot = i;
+        }
+        if let Some((base_v, max_indices, indices_h, args_h)) =
+            self.mesh_emul.as_ref().map(|e| {
+                (
+                    e.base_vertex.expect("mesh prologue sets base_vertex"),
+                    e.max_indices.expect("mesh prologue sets max_indices"),
+                    e.indices_h.expect("mesh prologue sets indices_h"),
+                    e.args_h.expect("mesh prologue sets args_h"),
+                )
+            })
+        {
+            let eq01 = self.s.m.cmp(c, pred::EQ, indices[0], indices[1]);
+            let eq12 = self.s.m.cmp(c, pred::EQ, indices[1], indices[2]);
+            let eq02 = self.s.m.cmp(c, pred::EQ, indices[0], indices[2]);
+            let deg012 = self.s.m.bin(c, Bin::Or, eq01, eq12);
+            let deg = self.s.m.bin(c, Bin::Or, deg012, eq02);
+            let culled = self.s.m.bin(c, Bin::Or, culled, deg);
+            let sentinel = self.s.m.i32(u32::MAX);
+            let no_verts = self.s.m.cmp(c, pred::EQ, base_v, sentinel);
+            let culled = self.s.m.bin(c, Bin::Or, culled, no_verts);
+            let on = self.s.m.bool(true);
+            let not_culled = self.s.m.bin(c, Bin::Xor, culled, on);
+            self.s.flags |= super::shader::flags::WAVE_OPS;
+            let emit_at = self.begin_guarded(Some(not_culled));
+            {
+                let c_emit = self.cur;
+                let i32t = self.s.t.i32;
+                let iu = self.s.m.undef(i32t);
+                let add_op = self.s.m.i32(0);
+                let umin_op = self.s.m.i32(6);
+                let three = self.s.m.i32(3);
+                let (k0, ku) = (self.s.m.i8(0), self.s.m.i8(1));
+                let w_total = self.s.op(
+                    c_emit,
+                    "waveActiveOp.i32",
+                    Attr::NoUnwind,
+                    i32t,
+                    119,
+                    &[three, k0, ku],
+                );
+                let w_prefix = self.s.op(
+                    c_emit,
+                    "wavePrefixOp.i32",
+                    Attr::NoUnwind,
+                    i32t,
+                    121,
+                    &[three, k0, ku],
+                );
+                let is_first = self.s.m.cmp(c_emit, pred::EQ, w_prefix, z);
+                let first_at = self.begin_guarded(Some(is_first));
+                let leader_base = {
+                    let c_first = self.cur;
+                    let base = self.s.op(
+                        c_first,
+                        "atomicBinOp.i32",
+                        Attr::NoUnwind,
+                        i32t,
+                        78,
+                        &[args_h, add_op, z, iu, iu, w_total],
+                    );
+                    let wave_end = self.s.m.bin(c_first, Bin::Add, base, w_total);
+                    let wave_wrap = self.s.m.cmp(c_first, pred::IULT, wave_end, base);
+                    let wave_over = self.s.m.cmp(c_first, pred::IUGT, wave_end, max_indices);
+                    let wave_overflow = self.s.m.bin(c_first, Bin::Or, wave_wrap, wave_over);
+                    let clamp_at = self.begin_guarded(Some(wave_overflow));
+                    {
+                        let c_clamp = self.cur;
+                        self.s.op(
+                            c_clamp,
+                            "atomicBinOp.i32",
+                            Attr::NoUnwind,
+                            i32t,
+                            78,
+                            &[args_h, umin_op, z, iu, iu, max_indices],
+                        );
+                    }
+                    self.end_guarded(clamp_at, &[]);
+                    base
+                };
+                let joined_base = self.end_guarded(first_at, &[(leader_base, z)])[0];
+                let c_after_first = self.cur;
+                let wave_base = self.s.op(
+                    c_after_first,
+                    "waveReadLaneFirst.i32",
+                    Attr::NoUnwind,
+                    i32t,
+                    118,
+                    &[joined_base],
+                );
+                let out_i = self.s.m.bin(c_after_first, Bin::Add, wave_base, w_prefix);
+                let no_wrap_wave = self.s.m.cmp(c_after_first, pred::IUGE, out_i, wave_base);
+                let end_i = self.s.m.bin(c_after_first, Bin::Add, out_i, three);
+                let no_wrap = self.s.m.cmp(c_after_first, pred::IUGE, end_i, out_i);
+                let in_cap = self.s.m.cmp(c_after_first, pred::IULE, end_i, max_indices);
+                let fits_i = self.s.m.bin(c_after_first, Bin::And, no_wrap_wave, no_wrap);
+                let ok_i = self.s.m.bin(c_after_first, Bin::And, fits_i, in_cap);
+                let write_at = self.begin_guarded(Some(ok_i));
+                {
+                    let c_write = self.cur;
+                    let k2 = self.s.m.i32(2);
+                    let byte_off = self.s.m.bin(c_write, Bin::Shl, out_i, k2);
+                    let g0 = self.s.m.bin(c_write, Bin::Add, base_v, indices[0]);
+                    let g1 = self.s.m.bin(c_write, Bin::Add, base_v, indices[1]);
+                    let g2 = self.s.m.bin(c_write, Bin::Add, base_v, indices[2]);
+                    let mask_7 = self.s.m.i8(7);
+                    let align_4 = self.s.m.i32(4);
+                    let void = self.s.t.void;
+                    self.s.op(
+                        c_write,
+                        "rawBufferStore.i32",
+                        Attr::NoUnwind,
+                        void,
+                        140,
+                        &[indices_h, byte_off, iu, g0, g1, g2, iu, mask_7, align_4],
+                    );
+                }
+                self.end_guarded(write_at, &[]);
+            }
+            self.end_guarded(emit_at, &[]);
+            self.end_guarded(at, &[]);
+            return Ok(());
         }
         let mut args = vec![flat];
         for i in indices {
@@ -14709,6 +15081,43 @@ impl<'a> Lower<'a> {
     }
 }
 
+/// Groups `(dword_offset, value)` writes into contiguous runs of up to 4 dwords
+/// for vectorized `rawBufferStore.i32` (`mask = (1 << count) - 1`).
+/// Preserves last-write-wins semantics if duplicate dword offsets appear.
+fn group_contiguous_dwords<T: Copy>(mut entries: Vec<(u32, T)>, undef: T) -> Vec<(u32, [T; 4], u8)> {
+    let mut ordered: Vec<(u32, usize, T)> = entries
+        .drain(..)
+        .enumerate()
+        .map(|(idx, (dword, val))| (dword, idx, val))
+        .collect();
+    ordered.sort_by_key(|&(dword, idx, _)| (dword, idx));
+    let mut deduped: Vec<(u32, T)> = Vec::with_capacity(ordered.len());
+    for (dword, _, val) in ordered {
+        if let Some(last) = deduped.last_mut()
+            && last.0 == dword
+        {
+            last.1 = val;
+        } else {
+            deduped.push((dword, val));
+        }
+    }
+
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < deduped.len() {
+        let base = deduped[i].0;
+        let mut vals = [undef; 4];
+        let mut count = 0u8;
+        while i < deduped.len() && count < 4 && deduped[i].0 == base + u32::from(count) {
+            vals[usize::from(count)] = deduped[i].1;
+            count += 1;
+            i += 1;
+        }
+        runs.push((base, vals, count));
+    }
+    runs
+}
+
 /// The DXIL interpolation mode of a kind of barycentrics (none for the
 /// pull model).
 fn interp_mode(kind: Barycentric) -> Option<u8> {
@@ -14721,4 +15130,184 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RestoreBarycentrics(bool);
+    impl Drop for RestoreBarycentrics {
+        fn drop(&mut self) {
+            set_host_barycentrics(self.0);
+        }
+    }
+
+    #[test]
+    fn host_barycentrics_flag_toggles_cleanly() {
+        let _guard = RestoreBarycentrics(host_supports_barycentrics());
+        assert!(host_supports_barycentrics());
+        set_host_barycentrics(false);
+        assert!(!host_supports_barycentrics());
+        set_host_barycentrics(true);
+        assert!(host_supports_barycentrics());
+    }
+
+    #[test]
+    fn group_contiguous_dwords_vectorizes_runs_and_preserves_last_write() {
+        assert_eq!(
+            group_contiguous_dwords(vec![(0, 10), (1, 11), (2, 12), (3, 13)], 0),
+            vec![(0, [10, 11, 12, 13], 4)]
+        );
+        assert_eq!(
+            group_contiguous_dwords(vec![(4, 20), (6, 22), (5, 21)], 0),
+            vec![(4, [20, 21, 22, 0], 3)]
+        );
+        assert_eq!(
+            group_contiguous_dwords(vec![(2, 1), (4, 2), (5, 3)], 0),
+            vec![(2, [1, 0, 0, 0], 1), (4, [2, 3, 0, 0], 2)]
+        );
+        assert_eq!(
+            group_contiguous_dwords(vec![(1, 7), (1, 9), (2, 8)], 0),
+            vec![(1, [9, 8, 0, 0], 2)]
+        );
+        assert_eq!(
+            group_contiguous_dwords(vec![(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)], 0),
+            vec![(0, [1, 2, 3, 4], 4), (4, [5, 0, 0, 0], 1)]
+        );
+    }
+
+    #[test]
+    fn mesh_emul_vectorized_store_and_single_atomic_validate_dxil() {
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        s.flags |= crate::emit::shader::flags::WAVE_OPS;
+        let b = s.entry;
+        let verts_h = s.root_uav_handle(crate::emit::shader::SLOT_MESH_VERTS);
+        let indices_h = s.root_uav_handle(crate::emit::shader::SLOT_MESH_INDICES);
+        let args_h = s.root_uav_handle(crate::emit::shader::SLOT_MESH_ARGS);
+        let i32t = s.t.i32;
+        let void = s.t.void;
+        let iu = s.m.undef(i32t);
+        let z = s.m.i32(0);
+        let three = s.m.i32(3);
+        let max_indices = s.m.i32(300);
+        let align_4 = s.m.i32(4);
+
+        // Vectorized 4-dword vertex store (mask 15).
+        let v0 = s.m.i32(0x3f80_0000);
+        let v1 = s.m.i32(0x4000_0000);
+        let v2 = s.m.i32(0x4040_0000);
+        let v3 = s.m.i32(0x4080_0000);
+        let mask_15 = s.m.i8(15);
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[verts_h, z, iu, v0, v1, v2, v3, mask_15, align_4],
+        );
+
+        // Degenerate cull + single wave-aggregated atomicAdd on args_h[0] + cold UMin clamp.
+        let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[z]);
+        let one = s.m.i32(1);
+        let two = s.m.i32(2);
+        let on = s.m.bool(true);
+        let i0 = tid;
+        let i1 = s.m.bin(b, Bin::Add, tid, one);
+        let i2 = s.m.bin(b, Bin::Add, tid, two);
+        let eq01 = s.m.cmp(b, pred::EQ, i0, i1);
+        let eq12 = s.m.cmp(b, pred::EQ, i1, i2);
+        let eq02 = s.m.cmp(b, pred::EQ, i0, i2);
+        let deg012 = s.m.bin(b, Bin::Or, eq01, eq12);
+        let deg = s.m.bin(b, Bin::Or, deg012, eq02);
+        let not_deg = s.m.bin(b, Bin::Xor, deg, on);
+
+        let b_emit = s.m.new_block();
+        let b_done = s.m.new_block();
+        s.m.terminate(b, Term::CondBr(not_deg, b_emit, b_done));
+
+        let (k0, ku) = (s.m.i8(0), s.m.i8(1));
+        let w_total = s.op(
+            b_emit,
+            "waveActiveOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            119,
+            &[three, k0, ku],
+        );
+        let w_prefix = s.op(
+            b_emit,
+            "wavePrefixOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            121,
+            &[three, k0, ku],
+        );
+        let is_first = s.m.cmp(b_emit, pred::EQ, w_prefix, z);
+        let b_first = s.m.new_block();
+        let b_clamp = s.m.new_block();
+        let b_first_end = s.m.new_block();
+        let b_after_first = s.m.new_block();
+        s.m.terminate(b_emit, Term::CondBr(is_first, b_first, b_after_first));
+
+        let add_op = s.m.i32(0);
+        let umin_op = s.m.i32(6);
+        let base = s.op(
+            b_first,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            78,
+            &[args_h, add_op, z, iu, iu, w_total],
+        );
+        let wave_end = s.m.bin(b_first, Bin::Add, base, w_total);
+        let wave_wrap = s.m.cmp(b_first, pred::IULT, wave_end, base);
+        let wave_over = s.m.cmp(b_first, pred::IUGT, wave_end, max_indices);
+        let wave_overflow = s.m.bin(b_first, Bin::Or, wave_wrap, wave_over);
+        s.m.terminate(b_first, Term::CondBr(wave_overflow, b_clamp, b_first_end));
+
+        s.op(
+            b_clamp,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            78,
+            &[args_h, umin_op, z, iu, iu, max_indices],
+        );
+        s.m.terminate(b_clamp, Term::Br(b_first_end));
+        s.m.terminate(b_first_end, Term::Br(b_after_first));
+
+        let joined_base = s.m.phi(b_after_first, i32t);
+        s.m.set_phi(joined_base, vec![(base, b_first_end), (z, b_emit)]);
+        let wave_base = s.op(
+            b_after_first,
+            "waveReadLaneFirst.i32",
+            Attr::NoUnwind,
+            i32t,
+            118,
+            &[joined_base],
+        );
+        let out_i = s.m.bin(b_after_first, Bin::Add, wave_base, w_prefix);
+        let byte_off = s.m.bin(b_after_first, Bin::Shl, out_i, two);
+        let mask_7 = s.m.i8(7);
+        s.op(
+            b_after_first,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[indices_h, byte_off, iu, i0, i1, i2, iu, mask_7, align_4],
+        );
+        s.m.terminate(b_after_first, Term::Br(b_done));
+        s.m.terminate(b_done, Term::Ret);
+
+        let mut dxil = s.finish();
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut dxil).expect("DXIL validation failed");
+        }
+    }
 }

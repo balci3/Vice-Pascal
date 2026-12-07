@@ -85,7 +85,8 @@ pub(crate) fn class(pool: Pool) -> Class {
         | Pool::Upload
         | Pool::ReadBack
         | Pool::Diagnostics
-        | Pool::AliasPool => Class::Required,
+        | Pool::AliasPool
+        | Pool::MeshEmul => Class::Required,
     }
 }
 
@@ -114,10 +115,29 @@ pub(crate) struct Figures {
 }
 
 impl Figures {
-    /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// What the layer aims to stay under: on cards with a budget at or below
+    /// [`TIGHT_BUDGET`] (such as 11 GB cards with ~10.1 GiB DXGI budget and
+    /// ~1.3 GiB unpooled driver VRAM), the budget less an eighth of it, at
+    /// least [`TIGHT_MARGIN_LEAST`]; on larger cards, the budget less a
+    /// sixteenth of it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        let margin = if self.budget <= TIGHT_BUDGET {
+            (self.budget / 8).max(TIGHT_MARGIN_LEAST)
+        } else {
+            (self.budget / 16).max(MARGIN_LEAST)
+        };
+        self.budget.saturating_sub(margin)
+    }
+
+    /// Maximum card memory use allowed when placing copies of title memory
+    /// ([`may_place`]): three fifths of the budget on cards at or below
+    /// [`TIGHT_BUDGET`], four fifths on larger cards.
+    pub(crate) fn place_limit(&self) -> u64 {
+        if self.budget <= TIGHT_BUDGET {
+            self.budget.saturating_mul(3) / 5
+        } else {
+            self.budget / 10 * 8
+        }
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -129,7 +149,13 @@ impl Figures {
     }
 }
 
-/// The least margin between the budget and the target.
+/// Cards whose budget is at or below this threshold (12 GiB, covering 11 GB
+/// cards like GTX 1080 Ti at ~10.1 GiB DXGI budget) use tighter VRAM margins
+/// and copy placement limits to prevent PCIe shared-memory spill.
+pub(crate) const TIGHT_BUDGET: u64 = 12 << 30;
+/// The least margin between the budget and the target on [`TIGHT_BUDGET`] cards.
+const TIGHT_MARGIN_LEAST: u64 = 1280 << 20;
+/// The least margin between the budget and the target on larger cards.
 const MARGIN_LEAST: u64 = 256 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
@@ -178,6 +204,22 @@ fn look() -> (Option<Figures>, u64) {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().0
+}
+
+/// The card's memory budget this frame, in bytes; `None`: the system reports
+/// no figures.
+pub(crate) fn budget() -> Option<u64> {
+    figures().map(|f| f.budget)
+}
+
+/// Whether the card's memory use is over the layer's target this frame.
+pub(crate) fn over_target() -> bool {
+    figures().is_some_and(|f| f.used > f.target())
+}
+
+/// Whether the card's budget is at or below [`TIGHT_BUDGET`] (12 GiB).
+pub(crate) fn tight_budget() -> bool {
+    budget().is_some_and(|b| b <= TIGHT_BUDGET)
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -235,13 +277,14 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
+/// under [`Figures::place_limit`] (60% of the budget on <=12 GiB cards,
+/// 80% on larger cards). Copies are made as the world loads, before its
+/// textures and targets are on the card: the remainder is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let may = f.used.saturating_add(PLACED_SINCE.load(Relaxed)).saturating_add(bytes) <= f.place_limit();
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
@@ -270,10 +313,10 @@ pub(crate) fn share_pool() -> bool {
 }
 
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// ([`share_pool`]): an 11 GB card (like GTX 1080 Ti) reports ~10.1–10.3 GiB
+/// system budget, which sits right around 10 GiB; threshold at 11 GiB keeps
+/// sharing active on 10–11 GB cards without affecting 16+ GB cards.
+const SHARE_UNDER: u64 = 11 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
@@ -351,4 +394,41 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn target_and_place_limit_tighten_for_12_gib_or_smaller_cards() {
+        // 11 GB GTX 1080 Ti (~10.1 GiB DXGI budget).
+        let gtx1080ti = Figures { budget: 10_342 * MIB, system: 10_342 * MIB, used: 0 };
+        assert_eq!(gtx1080ti.target(), gtx1080ti.budget - (gtx1080ti.budget / 8));
+        assert_eq!(gtx1080ti.place_limit(), gtx1080ti.budget * 3 / 5);
+
+        // 8 GiB card hits the 1280 MiB minimum margin floor.
+        let card_8g = Figures { budget: 8 * GIB, system: 8 * GIB, used: 0 };
+        assert_eq!(card_8g.target(), 8 * GIB - 1280 * MIB);
+        assert_eq!(card_8g.place_limit(), (8 * GIB) * 3 / 5);
+
+        // Exactly 12 GiB is still within the tight-budget threshold.
+        let card_12g = Figures { budget: 12 * GIB, system: 12 * GIB, used: 0 };
+        assert_eq!(card_12g.target(), 12 * GIB - (12 * GIB / 8));
+        assert_eq!(card_12g.place_limit(), (12 * GIB) * 3 / 5);
+    }
+
+    #[test]
+    fn target_and_place_limit_unchanged_above_12_gib() {
+        let card_16g = Figures { budget: 16 * GIB, system: 16 * GIB, used: 0 };
+        assert_eq!(card_16g.target(), 15 * GIB);
+        assert_eq!(card_16g.place_limit(), (16 * GIB) / 10 * 8);
+
+        let card_24g = Figures { budget: 24 * GIB, system: 24 * GIB, used: 0 };
+        assert_eq!(card_24g.target(), 24 * GIB - (24 * GIB / 16));
+        assert_eq!(card_24g.place_limit(), (24 * GIB) / 10 * 8);
+    }
 }

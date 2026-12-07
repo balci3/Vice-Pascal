@@ -1,3 +1,33 @@
+#ifdef LARP_NO_RT
+// No-RT fallback: inline ray queries replaced by stubs that always report a miss (GPU without DXR 1.1).
+struct NoRtAS { uint unused; };
+template<uint QueryFlags> struct NoRtQuery {
+    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) {}
+    bool Proceed() { return false; }
+    void Abort() {}
+    void CommitNonOpaqueTriangleHit() {}
+    uint CommittedStatus() { return 0u; }
+    uint CandidateType() { return 0u; }
+    float CommittedRayT() { return 0.0f; }
+    bool CommittedTriangleFrontFace() { return false; }
+    float2 CommittedTriangleBarycentrics() { return float2(0.0f, 0.0f); }
+    float2 CandidateTriangleBarycentrics() { return float2(0.0f, 0.0f); }
+    float3x4 CommittedObjectToWorld3x4() { return (float3x4)0; }
+    uint CommittedInstanceContributionToHitGroupIndex() { return 0u; }
+    uint CommittedInstanceIndex() { return 0u; }
+    uint CommittedInstanceID() { return 0u; }
+    uint CommittedGeometryIndex() { return 0u; }
+    uint CommittedPrimitiveIndex() { return 0u; }
+    float CandidateTriangleRayT() { return 0.0f; }
+    bool CandidateTriangleFrontFace() { return false; }
+    uint CandidateInstanceContributionToHitGroupIndex() { return 0u; }
+    uint CandidateGeometryIndex() { return 0u; }
+    uint CandidateInstanceID() { return 0u; }
+    uint CandidatePrimitiveIndex() { return 0u; }
+};
+#define RayQuery NoRtQuery
+#define RaytracingAccelerationStructure NoRtAS
+#endif
 // dbdbf36298727135 (TraceShadowRays_FullAdaptive): the program with its four walks of the light's structure
 // replaced by host ray queries. The program traces two shadow rays: trace 1, and trace 2, in waves where
 // the lanes' trace-1 results differ, which tests the light's own geometry (the owner match) against trace 1's
@@ -52,7 +82,11 @@ static uint _141;
 static bool _35296;
 
 ByteAddressBuffer table_lists : register(t252, space1);
+#ifdef LARP_NO_RT
+static NoRtAS scene0;
+#else
 RaytracingAccelerationStructure scene0 : register(t248, space1); // structure view 0 (.views): the pass's fixed view
+#endif
 ByteAddressBuffer view_strides : register(t255, space1);
 cbuffer _67_69 : register(b0, space0)
 {
@@ -3372,7 +3406,11 @@ void comp_main()
                         ShadowRaysHit _rh1 = shadow_rays_miss(asfloat(_3328));
                         if (_rs1 < TITLE_LIMIT)
                         {
+#ifdef LARP_NO_RT
+                            NoRtAS _rs1S = (NoRtAS)0;
+#else
                             RaytracingAccelerationStructure _rs1S = ResourceDescriptorHeap[_rs1];
+#endif
                             _rh1 = shadow_rays_trace(_rs1S, float3(asfloat(_3261), asfloat(_3262), asfloat(_3263)), _3306, float3(_3107, _3101, _3103), asfloat(_3328), _rp1, _72);
                         }
                         uint _9473 = _rh1.kind;          // hit kind (v14): 0 at E, the commit's kind
@@ -7032,7 +7070,11 @@ void comp_main()
                                     uint _rs3 = asuint(asfloat(heap_ByteAddressBuffer(_19690).Load<uint>((min(((_19734 < _19699) ? _19701 : _19734), 2147483584u) >> 2u) * 4 + 0))) & 16777215u;
                                     if (_rs3 < TITLE_LIMIT)
                                     {
+#ifdef LARP_NO_RT
+                                        NoRtAS _rs3S = (NoRtAS)0;
+#else
                                         RaytracingAccelerationStructure _rs3S = ResourceDescriptorHeap[_rs3];
+#endif
                                         _rh3 = shadow_rays_trace_at(_rs3S, float3(asfloat(_20789), asfloat(_20790), asfloat(_20791)), _20832, float3(_20608, _20610, _20612), asfloat(_20853), _rp3, _72, _17453, _20854);
                                     }
                                     _25514 = asuint(_rh3.t);          // t, else t max

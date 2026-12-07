@@ -1,3 +1,33 @@
+#ifdef LARP_NO_RT
+// No-RT fallback: inline ray queries replaced by stubs that always report a miss (GPU without DXR 1.1).
+struct NoRtAS { uint unused; };
+template<uint QueryFlags> struct NoRtQuery {
+    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) {}
+    bool Proceed() { return false; }
+    void Abort() {}
+    void CommitNonOpaqueTriangleHit() {}
+    uint CommittedStatus() { return 0u; }
+    uint CandidateType() { return 0u; }
+    float CommittedRayT() { return 0.0f; }
+    bool CommittedTriangleFrontFace() { return false; }
+    float2 CommittedTriangleBarycentrics() { return float2(0.0f, 0.0f); }
+    float2 CandidateTriangleBarycentrics() { return float2(0.0f, 0.0f); }
+    float3x4 CommittedObjectToWorld3x4() { return (float3x4)0; }
+    uint CommittedInstanceContributionToHitGroupIndex() { return 0u; }
+    uint CommittedInstanceIndex() { return 0u; }
+    uint CommittedInstanceID() { return 0u; }
+    uint CommittedGeometryIndex() { return 0u; }
+    uint CommittedPrimitiveIndex() { return 0u; }
+    float CandidateTriangleRayT() { return 0.0f; }
+    bool CandidateTriangleFrontFace() { return false; }
+    uint CandidateInstanceContributionToHitGroupIndex() { return 0u; }
+    uint CandidateGeometryIndex() { return 0u; }
+    uint CandidateInstanceID() { return 0u; }
+    uint CandidatePrimitiveIndex() { return 0u; }
+};
+#define RayQuery NoRtQuery
+#define RaytracingAccelerationStructure NoRtAS
+#endif
 // 07c93bfb77fecebb (CS_TraceShadowRays_Full): the program with its two walks of the light's structure replaced by
 // host ray queries.
 //
@@ -25,7 +55,11 @@
 static uint _15973;
 
 ByteAddressBuffer _54 : register(t252, space1);
+#ifdef LARP_NO_RT
+static NoRtAS scene0;
+#else
 RaytracingAccelerationStructure scene0 : register(t248, space1); // structure view 0 (.views): the pass's fixed view
+#endif
 ByteAddressBuffer _62 : register(t255, space1);
 cbuffer _69_71 : register(b0, space0)
 {
@@ -2933,7 +2967,11 @@ void comp_main()
                         ShadowRaysHit _rhH = shadow_rays_miss(asfloat(_2934));
                         if (_rsH < TITLE_LIMIT)
                         {
+#ifdef LARP_NO_RT
+                            NoRtAS _rsS = (NoRtAS)0;
+#else
                             RaytracingAccelerationStructure _rsS = ResourceDescriptorHeap[_rsH];
+#endif
                             _rhH = shadow_rays_trace(_rsS, float3(asfloat(_2878), asfloat(_2879), asfloat(_2880)), _2912, float3(asfloat(_2768), asfloat(_2770), asfloat(_2772)), asfloat(_2934), _rpH, _74);
                         }
                         uint _3010 = asuint(_rhH.t); // t, else t max

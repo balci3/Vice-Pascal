@@ -307,9 +307,34 @@ fn current_thread() -> *mut c_void {
     host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
 }
 
+/// MXCSR bits for Flush-To-Zero (FTZ, bit 15) and Denormals-Are-Zero (DAZ, bit 6),
+/// matching console float behavior (ported from GIMZZY / larp-dilih 1.2.3).
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+fn flush_denormals() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let flush = std::env::var("LARP_DENORMALS")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "keep" | "0" | "off"));
+        if flush {
+            tracing::info!("title threads: denormal floats flushed to zero as on the console (LARP_DENORMALS=flush)");
+        }
+        flush
+    })
+}
+
 /// Binds the calling thread, one that runs title code, where the title's
 /// threads run (the module's text). Called first by such a thread.
 pub fn title_thread() {
+    #[cfg(target_arch = "x86_64")]
+    if flush_denormals() {
+        // SAFETY: MXCSR is a thread-local x86_64 SSE control register; setting FTZ|DAZ is always valid.
+        unsafe {
+            let mxcsr = std::arch::x86_64::_mm_getcsr();
+            std::arch::x86_64::_mm_setcsr(mxcsr | FTZ_DAZ);
+        }
+    }
     bind(current_thread(), Side::Title);
 }
 
@@ -499,6 +524,30 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// Keeps Windows' wake-up priority boost enabled for the process when the title
+/// tries to disable it (`LARP_PRIORITY_BOOST=keep` by default; `=0` or `=off`
+/// passes the call through to the host).
+fn keep_priority_boost() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let keep = std::env::var("LARP_PRIORITY_BOOST")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"));
+        if keep {
+            tracing::info!("process wake-up priority boost kept enabled (LARP_PRIORITY_BOOST=keep)");
+        }
+        keep
+    })
+}
+
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable_priority_boost: i32) -> i32 {
+    if disable_priority_boost != 0 && keep_priority_boost() {
+        return 1;
+    }
+    let set = host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32);
+    set(process, disable_priority_boost)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -508,6 +557,11 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetProcessPriorityBoost),
+        ],
     }
 }

@@ -1,3 +1,33 @@
+#ifdef LARP_NO_RT
+// No-RT fallback: inline ray queries replaced by stubs that always report a miss (GPU without DXR 1.1).
+struct NoRtAS { uint unused; };
+template<uint QueryFlags> struct NoRtQuery {
+    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) {}
+    bool Proceed() { return false; }
+    void Abort() {}
+    void CommitNonOpaqueTriangleHit() {}
+    uint CommittedStatus() { return 0u; }
+    uint CandidateType() { return 0u; }
+    float CommittedRayT() { return 0.0f; }
+    bool CommittedTriangleFrontFace() { return false; }
+    float2 CommittedTriangleBarycentrics() { return float2(0.0f, 0.0f); }
+    float2 CandidateTriangleBarycentrics() { return float2(0.0f, 0.0f); }
+    float3x4 CommittedObjectToWorld3x4() { return (float3x4)0; }
+    uint CommittedInstanceContributionToHitGroupIndex() { return 0u; }
+    uint CommittedInstanceIndex() { return 0u; }
+    uint CommittedInstanceID() { return 0u; }
+    uint CommittedGeometryIndex() { return 0u; }
+    uint CommittedPrimitiveIndex() { return 0u; }
+    float CandidateTriangleRayT() { return 0.0f; }
+    bool CandidateTriangleFrontFace() { return false; }
+    uint CandidateInstanceContributionToHitGroupIndex() { return 0u; }
+    uint CandidateGeometryIndex() { return 0u; }
+    uint CandidateInstanceID() { return 0u; }
+    uint CandidatePrimitiveIndex() { return 0u; }
+};
+#define RayQuery NoRtQuery
+#define RaytracingAccelerationStructure NoRtAS
+#endif
 // be1e7049f0bd75d0, compute: DeferredGather_Shared (wave64, 64-bit node test; one query site, no candidate body).
 // Its console code is c44697c4f620d86e's (DeferredGather_Mixed) word for word but for the first six words, the
 // program's header; so is its translation: this file is that program's replacement under this name, and
@@ -73,7 +103,11 @@ RWBuffer<float4> heap_RWBuffer_float4(uint i) { RWBuffer<float4> r = ResourceDes
 Texture2D<float4> heap_Texture2D_float4(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 
 // The host top level of structure view 0 (table at root parameter 1, dword 8: console table +0x20; site 1).
+#ifdef LARP_NO_RT
+static NoRtAS _scene0;
+#else
 RaytracingAccelerationStructure _scene0 : register(t248, space1);
+#endif
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _q1;
 // The committed hit's fields the code after site 1 reads (set on a hit only; read only then).
 static uint _geometry1;

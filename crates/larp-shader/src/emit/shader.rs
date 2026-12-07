@@ -191,6 +191,19 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
 
+/// Mesh emulation root UAV/SRV slots in [`ROOT_CBV_SPACE`]:
+/// - `SLOT_MESH_VERTS`: `u240` (compute write) / `t240` (pass-through VS read)
+/// - `SLOT_MESH_INDICES`: `u241` (compute write, bound as `R32_UINT` index buffer)
+/// - `SLOT_MESH_ARGS`: `u242` (compute atomic `IndexCountPerInstance` at byte 0)
+/// - `SLOT_MESH_COUNTERS`: `u243` (dword 0: vertex cursor, dword 1: index probe)
+pub const SLOT_MESH_VERTS: u8 = 240;
+pub const SLOT_MESH_INDICES: u8 = 241;
+pub const SLOT_MESH_ARGS: u8 = 242;
+pub const SLOT_MESH_COUNTERS: u8 = 243;
+/// `RootType::Other` codes for mesh emulation ring bounds (in vertices / indices).
+pub const USER_MESH_MAX_VERTS: u32 = 0x10A;
+pub const USER_MESH_MAX_INDICES: u32 = 0x10B;
+
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;

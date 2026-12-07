@@ -222,8 +222,18 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// the first room's walls were drawn in every run.
 const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
-/// counted: a copy shaders write takes its size twice).
+/// counted: a copy shaders write takes its size twice), on cards above 12 GiB.
 const CARD_MOST: u64 = 1024 << 20;
+/// Cap for [`CARD_MOST`] on cards with budget <= 12 GiB.
+const CARD_MOST_TIGHT: u64 = 256 << 20;
+
+fn card_most_for(budget: Option<u64>) -> u64 {
+    if budget.is_some_and(|b| b <= crate::cardmem::TIGHT_BUDGET) {
+        CARD_MOST_TIGHT
+    } else {
+        CARD_MOST
+    }
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -261,7 +271,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, card_most_for(crate::cardmem::budget()));
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -308,6 +318,16 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+/// Cap for [`WINDOW_MAPPED_MOST`] on cards with budget <= 12 GiB.
+const WINDOW_MAPPED_MOST_TIGHT: u64 = 512 << 20;
+
+fn window_mapped_most_for(budget: Option<u64>) -> u64 {
+    if budget.is_some_and(|b| b <= crate::cardmem::TIGHT_BUDGET) {
+        WINDOW_MAPPED_MOST_TIGHT
+    } else {
+        WINDOW_MAPPED_MOST
+    }
+}
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -370,8 +390,9 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
+    let most = window_mapped_most_for(crate::cardmem::budget());
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -709,11 +730,10 @@ fn pooled(n: usize) -> Vec<u8> {
     v
 }
 
-/// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
-/// of those the largest one and the next ones up to `KEPT` bytes in all.
-fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+/// Maximum total capacity kept in [`POOL`] across idle snapshot buffers.
+const SNAPSHOT_POOL_KEPT: usize = 128 << 20;
+
+fn give_back_to(pool: &mut Vec<Vec<u8>>, v: Vec<u8>) {
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     pool.truncate(8);
@@ -721,8 +741,16 @@ fn give_back(v: Vec<u8>) {
     pool.retain(|v| {
         seen += 1;
         total = total.saturating_add(v.capacity());
-        seen == 1 || total <= KEPT
+        seen == 1 || total <= SNAPSHOT_POOL_KEPT
     });
+}
+
+/// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
+/// of those the largest one and the next ones up to [`SNAPSHOT_POOL_KEPT`]
+/// bytes in all.
+fn give_back(v: Vec<u8>) {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    give_back_to(&mut pool, v);
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -4802,5 +4830,36 @@ mod tests {
         // An ask that crosses the window's end takes the next one too,
         // under a key of its own.
         assert_eq!(window_of(0x403f_ff00, 0x4040_0001, WINDOW), (0x4000_0000, 2 * WINDOW));
+    }
+
+    #[test]
+    fn card_and_window_caps_scale_by_budget() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(card_most_for(Some(10 * GIB)), 256 * MIB);
+        assert_eq!(card_most_for(Some(12 * GIB)), 256 * MIB);
+        assert_eq!(card_most_for(Some(16 * GIB)), 1024 * MIB);
+        assert_eq!(card_most_for(None), 1024 * MIB);
+
+        assert_eq!(window_mapped_most_for(Some(10 * GIB)), 512 * MIB);
+        assert_eq!(window_mapped_most_for(Some(12 * GIB)), 512 * MIB);
+        assert_eq!(window_mapped_most_for(Some(16 * GIB)), 4096 * MIB);
+        assert_eq!(window_mapped_most_for(None), 4096 * MIB);
+    }
+
+    #[test]
+    fn snapshot_pool_enforces_128_mib_cap() {
+        const MIB: usize = 1 << 20;
+        let mut pool = Vec::new();
+        give_back_to(&mut pool, Vec::with_capacity(64 * MIB));
+        give_back_to(&mut pool, Vec::with_capacity(64 * MIB));
+        give_back_to(&mut pool, Vec::with_capacity(1 * MIB));
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.iter().map(Vec::capacity).sum::<usize>(), 128 * MIB);
+
+        // A single buffer larger than 128 MiB is still kept alone, evicting the rest.
+        give_back_to(&mut pool, Vec::with_capacity(140 * MIB));
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].capacity(), 140 * MIB);
     }
 }

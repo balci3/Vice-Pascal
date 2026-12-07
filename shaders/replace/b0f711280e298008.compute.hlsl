@@ -1,3 +1,33 @@
+#ifdef LARP_NO_RT
+// No-RT fallback: inline ray queries replaced by stubs that always report a miss (GPU without DXR 1.1).
+struct NoRtAS { uint unused; };
+template<uint QueryFlags> struct NoRtQuery {
+    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) {}
+    bool Proceed() { return false; }
+    void Abort() {}
+    void CommitNonOpaqueTriangleHit() {}
+    uint CommittedStatus() { return 0u; }
+    uint CandidateType() { return 0u; }
+    float CommittedRayT() { return 0.0f; }
+    bool CommittedTriangleFrontFace() { return false; }
+    float2 CommittedTriangleBarycentrics() { return float2(0.0f, 0.0f); }
+    float2 CandidateTriangleBarycentrics() { return float2(0.0f, 0.0f); }
+    float3x4 CommittedObjectToWorld3x4() { return (float3x4)0; }
+    uint CommittedInstanceContributionToHitGroupIndex() { return 0u; }
+    uint CommittedInstanceIndex() { return 0u; }
+    uint CommittedInstanceID() { return 0u; }
+    uint CommittedGeometryIndex() { return 0u; }
+    uint CommittedPrimitiveIndex() { return 0u; }
+    float CandidateTriangleRayT() { return 0.0f; }
+    bool CandidateTriangleFrontFace() { return false; }
+    uint CandidateInstanceContributionToHitGroupIndex() { return 0u; }
+    uint CandidateGeometryIndex() { return 0u; }
+    uint CandidateInstanceID() { return 0u; }
+    uint CandidatePrimitiveIndex() { return 0u; }
+};
+#define RayQuery NoRtQuery
+#define RaytracingAccelerationStructure NoRtAS
+#endif
 
 // b0f711280e298008, compute: RTDistantLODLightShadow. Per thread a shadow ray from the pixel towards a light over
 // a segment: site 1 against the first structure, site 2 against the second on the lanes site 1 left without a hit;
@@ -89,9 +119,17 @@ cbuffer _48_50 : register(b0, space0)
 
 
 // The host top level of structure view 0 (the table at root parameter 1, dword 16; sites 1 and 3).
+#ifdef LARP_NO_RT
+static NoRtAS scene0;
+#else
 RaytracingAccelerationStructure scene0 : register(t248, space1);
+#endif
 // The host top level of structure view 1 (the table at root parameter 1, dword 8; sites 2 and 4).
+#ifdef LARP_NO_RT
+static NoRtAS scene1;
+#else
 RaytracingAccelerationStructure scene1 : register(t249, space1);
+#endif
 
 SamplerState _53 : register(s0, space0);
 

@@ -149,6 +149,11 @@ struct File {
     interface: Option<Interface>,
     /// Same program and interface compiled for the 2M-slot descriptor heap.
     wide: Option<Box<File>>,
+    /// Non-RT fallback compiled without DXR 1.1 `RayQuery` / RTAS bindings,
+    /// used only when the host GPU lacks D3D12 Raytracing Tier 1.1.
+    no_rt: Option<Box<File>>,
+    /// True when this `File` was loaded from `no-rt/` and strips RTAS bindings.
+    is_no_rt: bool,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -182,10 +187,41 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// Whether the host D3D12 device supports Raytracing Tier 1.1 (`InlineRayQuery`).
+/// Returns `true` when no device exists (offline `translate` or tests) so default RT
+/// replacements remain active.
+fn rt_tier_1_1() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    let Some(h) = crate::host::host() else {
+        return true;
+    };
+    *SUPPORTED.get_or_init(|| {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS5,
+            D3D12_RAYTRACING_TIER_1_1,
+        };
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        // SAFETY: queries D3D12 options5 into a zeroed struct of exact size.
+        let asked = unsafe {
+            h.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        asked.is_ok() && options.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0
+    })
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let file = files().get(&(hash.to_owned(), stage))?;
+    if !rt_tier_1_1()
+        && let Some(no_rt) = file.no_rt.as_deref()
+    {
+        return Some(no_rt);
+    }
     if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
         return file.wide.as_deref();
     }
@@ -327,9 +363,11 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         }
     }
     // A wide variant inherits the portable file's interface and structure views.
+    // A no-rt variant inherits only the non-RT interface and drops all RTAS views.
     // Only installed replacements qualify, so removing one also removes its variant.
     for file in files.values_mut() {
-        let path = dir.join("heap-2097152").join(file.path.file_name().expect("loaded from the folder"));
+        let name = file.path.file_name().expect("loaded from the folder");
+        let path = dir.join("heap-2097152").join(name);
         if path.is_file() {
             match load(&path) {
                 Ok((_, mut wide)) => {
@@ -341,6 +379,22 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
                 Err(why) => {
                     refused += 1;
                     tracing::warn!(file = %path.display(), "wide shader replacement refused: {why}");
+                }
+            }
+        }
+        let no_rt_path = dir.join("no-rt").join(name);
+        if no_rt_path.is_file() {
+            match load(&no_rt_path) {
+                Ok((_, mut no_rt)) => {
+                    no_rt.views.clear();
+                    no_rt.heap = false;
+                    no_rt.interface.clone_from(&file.interface);
+                    no_rt.is_no_rt = true;
+                    file.no_rt = Some(Box::new(no_rt));
+                }
+                Err(why) => {
+                    refused += 1;
+                    tracing::warn!(file = %no_rt_path.display(), "no-rt shader replacement refused: {why}");
                 }
             }
         }
@@ -501,6 +555,8 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         heap: false,
         interface: None,
         wide: None,
+        no_rt: None,
+        is_no_rt: false,
     };
     Ok(((hash, stage), file))
 }
@@ -685,7 +741,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         return None;
     }
     let file = file(hash, stage)?;
-    let with = match with_views(host, &file.views) {
+    let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -698,6 +754,13 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    if file.is_no_rt {
+        with.root_srvs.retain(|&slot| !is_rtas_slot(slot));
+        with.root_uavs.retain(|&slot| slot != SLOT_RT_COUNTS && !crate::rt::is_positions_slot(slot));
+        with.user_data.retain(|u| {
+            !matches!(u.root, RootType::Other(k) if k >= USER_RTAS && k < USER_RTAS + u32::from(RTAS_VIEWS))
+        });
+    }
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -818,6 +881,8 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        mesh_emul_vs: Vec::new(),
+        mesh_vertex_stride: 0,
     };
     for p in &native.layout {
         match p.root {

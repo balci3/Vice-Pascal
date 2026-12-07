@@ -1,3 +1,33 @@
+#ifdef LARP_NO_RT
+// No-RT fallback: inline ray queries replaced by stubs that always report a miss (GPU without DXR 1.1).
+struct NoRtAS { uint unused; };
+template<uint QueryFlags> struct NoRtQuery {
+    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) {}
+    bool Proceed() { return false; }
+    void Abort() {}
+    void CommitNonOpaqueTriangleHit() {}
+    uint CommittedStatus() { return 0u; }
+    uint CandidateType() { return 0u; }
+    float CommittedRayT() { return 0.0f; }
+    bool CommittedTriangleFrontFace() { return false; }
+    float2 CommittedTriangleBarycentrics() { return float2(0.0f, 0.0f); }
+    float2 CandidateTriangleBarycentrics() { return float2(0.0f, 0.0f); }
+    float3x4 CommittedObjectToWorld3x4() { return (float3x4)0; }
+    uint CommittedInstanceContributionToHitGroupIndex() { return 0u; }
+    uint CommittedInstanceIndex() { return 0u; }
+    uint CommittedInstanceID() { return 0u; }
+    uint CommittedGeometryIndex() { return 0u; }
+    uint CommittedPrimitiveIndex() { return 0u; }
+    float CandidateTriangleRayT() { return 0.0f; }
+    bool CandidateTriangleFrontFace() { return false; }
+    uint CandidateInstanceContributionToHitGroupIndex() { return 0u; }
+    uint CandidateGeometryIndex() { return 0u; }
+    uint CandidateInstanceID() { return 0u; }
+    uint CandidatePrimitiveIndex() { return 0u; }
+};
+#define RayQuery NoRtQuery
+#define RaytracingAccelerationStructure NoRtAS
+#endif
 // 41d9434155880e8a, compute: RaytraceVBuffer_RayBinning_ShaderBinning_Mixed, the reflections' trace: the
 // V-buffer of traced hits (instance, primitive, barycentrics, record index) that the per-material shading
 // reads. Wave32, the console's 64-bit walk (image_bvh64_intersect_ray), three sites.
@@ -156,9 +186,17 @@ static const uint _138[1188] = { 1065353216u, 0u, 0u, 0u, 1065353216u, 0u, 0u, 0
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
 // The host top level of structure view 0 (table at root parameter 1, +0x80: sites 1 and 2).
+#ifdef LARP_NO_RT
+static NoRtAS scene0;
+#else
 RaytracingAccelerationStructure scene0 : register(t248, space1);
+#endif
 // The host top level of structure view 1 (table at root parameter 1, +0xE0: site 3).
+#ifdef LARP_NO_RT
+static NoRtAS scene1;
+#else
 RaytracingAccelerationStructure scene1 : register(t249, space1);
+#endif
 // The layer's copies of its bottom levels' triangle positions (crates/larp-gpu/src/rt.rs, Range):
 // a copy is dword 0 the geometries G, dwords 1..G each geometry's first triangle, dword G + 1 the
 // triangles, then from byte 4 (G + 2) 36 bytes a triangle: its vertices' float3 in index order,

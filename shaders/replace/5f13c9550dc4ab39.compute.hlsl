@@ -65,8 +65,10 @@ cbuffer _35_37 : register(b0, space0)
     float4 _37_m0[4] : packoffset(c0);
 };
 
+#ifndef LARP_NO_RT
 // The host top level of structure view 0 (table at root parameter 1, dword 32; site 1).
 uniform RaytracingAccelerationStructure _31 : register(t248, space1);
+#endif
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -82,7 +84,9 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _41[512];
+#ifndef LARP_NO_RT
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> _531;
+#endif
 
 void comp_main()
 {
@@ -187,6 +191,7 @@ void comp_main()
         float _496 = mad(asfloat(heap_ByteAddressBuffer(_248).Load<uint>((min(((_271 < _244) ? _269 : _271), 2147483584u) >> 2u) * 4 + 0)), mad(((_469 == 0.0f) || _354) ? 0.0f : _474, 2.0f, -1.0f), _264.z);
         float _497 = mad(_268, mad(((_473 == 0.0f) || _357) ? 0.0f : _485, 2.0f, -1.0f), _264.x);
         bool _538;
+#ifndef LARP_NO_RT
         if (((((((0.0f <= _455) && (!(isnan(_497) || isnan(_497)))) && (!(isnan(_495) || isnan(_495)))) && (!(isnan(_496) || isnan(_496)))) && (!(isnan(_352) || isnan(_352)))) && (!(isnan(_492) || isnan(_492)))) && (!(isnan(_351) || isnan(_351))))
         {
             RayDesc _1ident = {float3(_497, _495, _496), 0.0f, float3(_352, _492, _351), _455};
@@ -204,6 +209,9 @@ void comp_main()
         {
             _538 = false;
         }
+#else
+        _538 = false;
+#endif
         uint _545 = asuint(asfloat(table_lists.Load<uint>((_434 >> 2u) * 4 + 0)));
         bool _547 = (_545 >> 31u) != 0u;
         uint _551 = min((_547 ? HEAP_VIEW_SLOT : _545), NULL_SLOT);

@@ -1,3 +1,29 @@
+#ifdef LARP_NO_RT
+// No-RT fallback: inline ray queries replaced by stubs that always report a miss (GPU without DXR 1.1).
+struct NoRtAS { uint unused; };
+template<uint QueryFlags> struct NoRtQuery {
+    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) {}
+    bool Proceed() { return false; }
+    void Abort() {}
+    void CommitNonOpaqueTriangleHit() {}
+    uint CommittedStatus() { return 0u; }
+    float CommittedRayT() { return 0.0f; }
+    bool CommittedTriangleFrontFace() { return false; }
+    float2 CommittedTriangleBarycentrics() { return float2(0.0f, 0.0f); }
+    uint CommittedInstanceContributionToHitGroupIndex() { return 0u; }
+    uint CommittedInstanceIndex() { return 0u; }
+    uint CommittedGeometryIndex() { return 0u; }
+    uint CommittedPrimitiveIndex() { return 0u; }
+    float CandidateTriangleRayT() { return 0.0f; }
+    bool CandidateTriangleFrontFace() { return false; }
+    uint CandidateInstanceContributionToHitGroupIndex() { return 0u; }
+    uint CandidateGeometryIndex() { return 0u; }
+    uint CandidateInstanceID() { return 0u; }
+    uint CandidatePrimitiveIndex() { return 0u; }
+};
+#define RayQuery NoRtQuery
+#define RaytracingAccelerationStructure NoRtAS
+#endif
 // b58eb3ca6ee46427, compute: IrradianceCache_GatherVBuffer_WithFar.
 //
 // The layer's translation of the console program with its query sites as host ray queries (the translator's
@@ -197,11 +223,23 @@ cbuffer _58_60 : register(b0, space0)
 };
 
 // The host top level of structure view 0 (table at root parameter 1, dword 32; sites 1, 4, 5).
+#ifdef LARP_NO_RT
+static NoRtAS _48;
+#else
 uniform RaytracingAccelerationStructure _48 : register(t248, space1);
+#endif
 // The host top level of structure view 1 (table at root parameter 1, dword 16; sites 2, 3, 6, 8).
+#ifdef LARP_NO_RT
+static NoRtAS _49;
+#else
 uniform RaytracingAccelerationStructure _49 : register(t249, space1);
+#endif
 // The host top level of structure view 2 (table at root parameter 1, dword 48; site 7).
+#ifdef LARP_NO_RT
+static NoRtAS _54;
+#else
 uniform RaytracingAccelerationStructure _54 : register(t250, space1);
+#endif
 SamplerState _63 : register(s0, space0);
 
 // The views the code takes from the view heap by index, typed as the translation's handles.

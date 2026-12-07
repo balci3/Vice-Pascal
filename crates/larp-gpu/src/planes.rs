@@ -35,6 +35,7 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    float shadow_lift;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -70,17 +71,66 @@ float4 texel(Corner c) : SV_Target {
         col.rgb = linear_to_pq(lin2020 * paper_white_nits);
         return col;
     }
-    if (exposure_mul != 1.0) {
+    if (exposure_mul != 1.0 || shadow_lift > 0.0) {
         if ((flags & 1u) != 0u) {
-            col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
+            float3 lin = pq_to_linear(col.rgb) * exposure_mul;
+            if (shadow_lift > 0.0) {
+                float norm = max(paper_white_nits, 80.0);
+                float3 n = lin / norm;
+                float lum = dot(n, float3(0.2126, 0.7152, 0.0722));
+                float dark_w = pow(saturate(1.0 - lum * 3.0), 2.5);
+                float non_black = smoothstep(0.0, 0.0008, lum);
+                n = n * (1.0 + shadow_lift * 6.0 * dark_w) + float3(0.018, 0.019, 0.022) * shadow_lift * dark_w * non_black;
+                lin = n * norm;
+            }
+            col.rgb = linear_to_pq(lin);
         } else {
             float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
+            if (shadow_lift > 0.0) {
+                float lum = dot(lin, float3(0.2126, 0.7152, 0.0722));
+                float dark_w = pow(saturate(1.0 - lum * 3.0), 2.5);
+                float non_black = smoothstep(0.0, 0.0008, lum);
+                lin = lin * (1.0 + shadow_lift * 6.0 * dark_w) + float3(0.018, 0.019, 0.022) * shadow_lift * dark_w * non_black;
+            }
             col.rgb = pow(saturate(lin), 1.0 / 2.2);
         }
     }
     return col;
 }
 "#;
+
+/// Default shadow-lift strength when DXR 1.1 is unavailable (lifts only crushed
+/// shadows below lum < 0.33 caused by missing ray-traced GI, leaving midtones
+/// and bright highlights untouched).
+const NON_RT_DEFAULT_SHADOW_LIFT: f32 = 0.45;
+const MAX_SHADOW_LIFT: f32 = 1.0;
+
+fn parse_shadow_lift(raw: Option<&str>, rt_supported: bool) -> f32 {
+    if let Some(val) = raw.and_then(|s| s.trim().parse::<f32>().ok()) {
+        return if val.is_finite() { val.clamp(0.0, MAX_SHADOW_LIFT) } else { 0.0 };
+    }
+    if rt_supported { 0.0 } else { NON_RT_DEFAULT_SHADOW_LIFT }
+}
+
+fn shadow_lift(device: &ID3D12Device) -> f32 {
+    static LIFT: OnceLock<f32> = OnceLock::new();
+    *LIFT.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        // SAFETY: queries D3D12 options5 into zeroed struct of exact size.
+        let asked = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        let rt_supported = asked.is_ok() && options.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
+        let raw = std::env::var("LARP_SHADOW_LIFT").ok();
+        let lift = parse_shadow_lift(raw.as_deref(), rt_supported);
+        tracing::info!(lift, rt_supported, "present planes: shadow lift (LARP_SHADOW_LIFT)");
+        lift
+    })
+}
 
 /// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
 static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
@@ -171,7 +221,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 4,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -378,7 +428,8 @@ pub(crate) fn record(
         } else {
             0
         };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
+        let shadow_lift = if blend { 0.0f32 } else { shadow_lift(&host.device) };
+        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, shadow_lift.to_bits()];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
@@ -427,5 +478,14 @@ mod tests {
         let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
+    }
+
+    #[test]
+    fn shadow_lift_defaults_only_when_raytracing_unavailable() {
+        assert_eq!(parse_shadow_lift(None, true), 0.0);
+        assert_eq!(parse_shadow_lift(None, false), NON_RT_DEFAULT_SHADOW_LIFT);
+        assert_eq!(parse_shadow_lift(Some("0"), false), 0.0);
+        assert_eq!(parse_shadow_lift(Some("2.5"), true), MAX_SHADOW_LIFT);
+        assert_eq!(parse_shadow_lift(Some("-0.5"), false), 0.0);
     }
 }

@@ -73,7 +73,11 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        hash.update(&[
+            u8::from(larp_shader::emit::host_uses_wave32()),
+            u8::from(larp_shader::emit::host_supports_barycentrics()),
+            u8::from(larp_shader::emit::host_emulates_mesh()),
+        ]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -204,7 +208,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -315,6 +319,9 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.mesh_vertex_stride);
+    word(&mut out, s.mesh_emul_vs.len() as u32);
+    out.extend(&s.mesh_emul_vs);
     out
 }
 
@@ -400,6 +407,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let mesh_vertex_stride = r.word()?;
+    let mesh_emul_vs = r.list()?;
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -415,6 +424,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        mesh_emul_vs,
+        mesh_vertex_stride,
     })
 }
 

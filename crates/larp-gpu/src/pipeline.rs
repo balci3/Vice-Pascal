@@ -60,7 +60,14 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    /// Original container byte length (kept for logging after `container` is released).
+    container_len: usize,
+    /// Raw console container bytes; released once translated (and quad-translated
+    /// for pixel shaders) after the container is known to be persisted on disk.
+    container: std::sync::RwLock<Option<Vec<u8>>>,
+    /// Whether this shader's container is persisted in `created-shaders.bin`
+    /// (loaded from disk or appended by `created::save`).
+    on_disk: std::sync::atomic::AtomicBool,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -109,7 +116,9 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container_len: bytes.len(),
+                container: std::sync::RwLock::new(Some(bytes.to_vec())),
+                on_disk: std::sync::atomic::AtomicBool::new(false),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
             })
@@ -138,20 +147,81 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// Original container byte length (preserved even after raw bytes are released).
+    pub(crate) fn container_len(&self) -> usize {
+        self.container_len
+    }
+
+    /// Runs `f` with the raw container bytes if they have not been released.
+    pub(crate) fn with_container<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        let guard = self.container.read().unwrap_or_else(|e| e.into_inner());
+        guard.as_deref().map(f)
+    }
+
+    /// Marks this shader's container as persisted in `created-shaders.bin` and
+    /// releases its raw bytes if translation is already complete.
+    pub(crate) fn mark_on_disk(&self) {
+        self.on_disk.store(true, std::sync::atomic::Ordering::Release);
+        self.maybe_release_container();
+    }
+
+    /// Whether raw container bytes are no longer needed and can be dropped.
+    fn can_release_container(&self) -> bool {
+        if !self.on_disk.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let Some(translated) = self.translated.get() else {
+            return false;
+        };
+        if self.stage == "pixel" {
+            // Pixel shaders may later need their raw container for `quad_translated()`,
+            // unless `quad` is already initialized or translation failed / was replaced
+            // (in which case `quad_translated()` returns `None` without reading bytes).
+            let quad_unneeded = match translated {
+                None => true,
+                Some(t) => t.replaced,
+            };
+            if !quad_unneeded && self.quad.get().is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Drops raw container bytes once [`Self::can_release_container`] holds,
+    /// updating `KEPT[1]`.
+    fn maybe_release_container(&self) {
+        if !self.can_release_container() {
+            return;
+        }
+        let released = {
+            let mut guard = self.container.write().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(bytes) = released {
+            KEPT[1].fetch_sub(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            drop(bytes);
+        }
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
-        timed(
+        let result = timed(
             &self.translated,
             || {
+                let guard = self.container.read().unwrap_or_else(|e| e.into_inner());
+                let Some(container) = guard.as_deref() else {
+                    return None;
+                };
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = translate(container, false);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
                 let mut without = false;
                 if let Err(e) = &done
-                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
+                    && let Some(t) = untranslated(container, &self.hash, self.stage)
                 {
                     tracing::debug!(
                         stage = self.stage,
@@ -168,7 +238,7 @@ impl Shader {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
@@ -232,7 +302,7 @@ impl Shader {
                 }
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() && self.stage == "pixel" {
-                    let kills = larp_shader::emit::live_quad_kills(&self.container);
+                    let kills = larp_shader::emit::live_quad_kills(container);
                     if kills > 0 {
                         use std::sync::atomic::Ordering::Relaxed;
                         LIVE_QUADS[0].fetch_add(1, Relaxed);
@@ -243,7 +313,7 @@ impl Shader {
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() {
                     use std::sync::atomic::Ordering::Relaxed;
-                    for (k, n) in larp_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
+                    for (k, n) in larp_shader::emit::lane_reads(container).into_iter().enumerate() {
                         if n > 0 {
                             LANE_READS[2 * k].fetch_add(1, Relaxed);
                             LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
@@ -252,7 +322,9 @@ impl Shader {
                 }
                 done.ok()
             },
-        )
+        );
+        self.maybe_release_container();
+        result
     }
 
     /// A pixel program's quad mask variant, made on first use: its translation
@@ -263,7 +335,7 @@ impl Shader {
     /// replacement's (a replacement has no variant): its draws with a quad
     /// sample mask are drawn whole. Each is said once.
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
-        timed(
+        let result = timed(
             &self.quad,
             || {
                 if self.stage != "pixel" || self.translated()?.replaced {
@@ -276,12 +348,16 @@ impl Shader {
                     }
                     return None;
                 }
+                let guard = self.container.read().unwrap_or_else(|e| e.into_inner());
+                let Some(container) = guard.as_deref() else {
+                    return None;
+                };
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(container, true);
                 drop(zone);
                 match done {
                     Ok(t) => {
-                        let first = depth_first(&self.container);
+                        let first = depth_first(container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
                             hash = %self.hash,
@@ -303,7 +379,9 @@ impl Shader {
                     }
                 }
             },
-        )
+        );
+        self.maybe_release_container();
+        result
     }
 }
 
@@ -377,7 +455,9 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
-        container: Vec::new(),
+        container_len: 0,
+        container: std::sync::RwLock::new(None),
+        on_disk: std::sync::atomic::AtomicBool::new(true),
         translated,
         quad: OnceLock::new(),
     }))
@@ -450,12 +530,16 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
-        return false;
-    };
-    c.part(FourCC::DXIL)
-        .and_then(|part| larp_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+    shader
+        .with_container(|bytes| {
+            let Ok(c) = Container::parse(bytes) else {
+                return false;
+            };
+            c.part(FourCC::DXIL)
+                .and_then(|part| larp_shader::native_programs(part.data).ok())
+                .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+        })
+        .unwrap_or(false)
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
@@ -566,7 +650,7 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "pipeline: first bind");
+        tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container_len(), hash = %shader.hash, "pipeline: first bind");
     }
 }
 
@@ -912,6 +996,7 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
+pub mod precompile;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1036,4 +1121,103 @@ pub(crate) fn live_quads_report() {
         LIVE_QUADS[0].load(Relaxed),
         LIVE_QUADS[1].load(Relaxed)
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_translated(replaced: bool) -> Translated {
+        Translated {
+            host: larp_shader::emit::HostShader {
+                stage: larp_shader::native::HwStage::Cs,
+                dxil: Vec::new(),
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0, 0],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+                mesh_emul_vs: Vec::new(),
+                mesh_vertex_stride: 0,
+            },
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced,
+        }
+    }
+
+    #[test]
+    fn non_pixel_shader_releases_container_only_after_translated_and_on_disk() {
+        let payload = vec![0xAB; 4096];
+        let shader = Shader {
+            stage: "compute",
+            hash: "0123456789abcdef".to_owned(),
+            container_len: payload.len(),
+            container: std::sync::RwLock::new(Some(payload.clone())),
+            on_disk: std::sync::atomic::AtomicBool::new(false),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+        };
+        KEPT[1].fetch_add(payload.len() as u64, std::sync::atomic::Ordering::Relaxed);
+
+        // Before translation and before on_disk: container stays alive.
+        shader.maybe_release_container();
+        assert!(shader.with_container(|b| b.len()).is_some());
+
+        // After translation, still not persisted on disk: container stays alive.
+        let _ = shader.translated.set(Some(synthetic_translated(false)));
+        shader.maybe_release_container();
+        assert!(shader.with_container(|b| b.len()).is_some());
+
+        // Once marked on disk, raw container bytes are released and container_len is preserved.
+        let kept_before = KEPT[1].load(std::sync::atomic::Ordering::Relaxed);
+        shader.mark_on_disk();
+        assert!(shader.with_container(|b| b.len()).is_none());
+        assert_eq!(shader.container_len(), payload.len());
+        assert_eq!(
+            KEPT[1].load(std::sync::atomic::Ordering::Relaxed),
+            kept_before - payload.len() as u64
+        );
+    }
+
+    #[test]
+    fn pixel_shader_keeps_container_until_quad_translated() {
+        let payload = vec![0xCD; 2048];
+        let shader = Shader {
+            stage: "pixel",
+            hash: "fedcba9876543210".to_owned(),
+            container_len: payload.len(),
+            container: std::sync::RwLock::new(Some(payload.clone())),
+            on_disk: std::sync::atomic::AtomicBool::new(true),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+        };
+        KEPT[1].fetch_add(payload.len() as u64, std::sync::atomic::Ordering::Relaxed);
+
+        // After primary translation only, pixel shader must retain container for quad variant.
+        let _ = shader.translated.set(Some(synthetic_translated(false)));
+        shader.maybe_release_container();
+        assert_eq!(shader.with_container(|b| b.len()), Some(payload.len()));
+
+        // Once quad variant is also populated, container bytes are released.
+        let kept_before = KEPT[1].load(std::sync::atomic::Ordering::Relaxed);
+        let _ = shader.quad.set(Some(synthetic_translated(false)));
+        shader.maybe_release_container();
+        assert!(shader.with_container(|b| b.len()).is_none());
+        assert_eq!(shader.container_len(), payload.len());
+        assert_eq!(
+            KEPT[1].load(std::sync::atomic::Ordering::Relaxed),
+            kept_before - payload.len() as u64
+        );
+    }
 }

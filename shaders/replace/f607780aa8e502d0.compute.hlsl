@@ -51,10 +51,12 @@ cbuffer _36_38 : register(b0, space0)
     float4 _38_m0[5] : packoffset(c0);
 };
 
+#ifndef LARP_NO_RT
 // The host top level of structure view 0 (table at root parameter 1, dword 32; site 1).
 uniform RaytracingAccelerationStructure _31 : register(t248, space1);
 // The host top level of structure view 1 (table at root parameter 1, dword 24; site 2).
 uniform RaytracingAccelerationStructure _32 : register(t249, space1);
+#endif
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -70,8 +72,10 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _42[512];
+#ifndef LARP_NO_RT
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> _619;
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES> _715;
+#endif
 
 void comp_main()
 {
@@ -212,6 +216,7 @@ void comp_main()
         uint _583 = (countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u;
         _42[_583] = 4294967295u;
         bool _626;
+#ifndef LARP_NO_RT
         if (((((((0.0f <= _570) && (!(isnan(_433) || isnan(_433)))) && (!(isnan(_432) || isnan(_432)))) && (!(isnan(_434) || isnan(_434)))) && (!(isnan(_581) || isnan(_581)))) && (!(isnan(_580) || isnan(_580)))) && (!(isnan(_582) || isnan(_582))))
         {
             RayDesc _2ident = {float3(_433, _432, _434), 0.0f, float3(_581, _580, _582), _570};
@@ -229,6 +234,9 @@ void comp_main()
         {
             _626 = false;
         }
+#else
+        _626 = false;
+#endif
         uint _628 = uint(_626);
         float _629 = asfloat((!_440) ? 0u : _504);
         precise float _630 = _570 - _629;
@@ -259,6 +267,7 @@ void comp_main()
             precise float _682 = 0.0f - _658;
             precise float _683 = 0.0f - _666;
             bool _722;
+#ifndef LARP_NO_RT
             if (((((((0.0f <= _630) && (!(isnan(_676) || isnan(_676)))) && (!(isnan(_678) || isnan(_678)))) && (!(isnan(_680) || isnan(_680)))) && (!(isnan(_682) || isnan(_682)))) && (!(isnan(_683) || isnan(_683)))) && (!(isnan(_681) || isnan(_681))))
             {
                 RayDesc _3ident = {float3(_676, _678, _680), 0.0f, float3(_682, _683, _681), _630};
@@ -276,6 +285,9 @@ void comp_main()
             {
                 _722 = false;
             }
+#else
+            _722 = false;
+#endif
             _724 = uint(_722);
         }
         uint _729 = asuint(asfloat(table_lists.Load<uint>((_549 >> 2u) * 4 + 0)));

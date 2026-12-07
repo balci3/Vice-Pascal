@@ -96,7 +96,7 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, heap_size: Option<u32>) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, heap_size: Option<u32>, no_rt: bool) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
     command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
@@ -104,6 +104,9 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, heap_size: Option<
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
+    }
+    if no_rt {
+        command.arg("-DLARP_NO_RT=1");
     }
     let run = command
         .arg(from)
@@ -160,8 +163,13 @@ fn replacements() {
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
-        for (dir, wide) in [(out.clone(), false), (out.join("heap-2097152"), true)] {
-            if wide && !uses_layout {
+        let has_no_rt = source.contains("LARP_NO_RT");
+        for (dir, wide, no_rt) in [
+            (out.clone(), false, false),
+            (out.join("heap-2097152"), true, false),
+            (out.join("no-rt"), false, true),
+        ] {
+            if (wide && !uses_layout) || (no_rt && !has_no_rt) {
                 continue;
             }
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
@@ -169,7 +177,14 @@ fn replacements() {
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 })) {
+            if let Err(e) = compile(
+                compiler.get_or_insert_with(dxc),
+                path,
+                &to,
+                profile,
+                uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
+                no_rt,
+            ) {
                 failed.push(e);
             }
         }

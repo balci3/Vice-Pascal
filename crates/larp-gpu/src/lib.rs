@@ -87,6 +87,7 @@ pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
+mod mesh_emul;
 pub mod overlay;
 mod output_mode;
 pub mod pipeline;

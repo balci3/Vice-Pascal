@@ -120,7 +120,7 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
-    fn make(&self) {
+    pub(super) fn make(&self) {
         if self.made.get().is_some() {
             return;
         }
@@ -228,7 +228,10 @@ impl Pending {
         let named: Vec<String> = self
             .shaders
             .iter()
-            .map(|s| format!("{} {} {}", s.stage, s.hash, entry_name(&s.container).unwrap_or("?")))
+            .map(|s| {
+                let name = s.with_container(|c| entry_name(c).map(str::to_owned)).flatten();
+                format!("{} {} {}", s.stage, s.hash, name.as_deref().unwrap_or("?"))
+            })
             .collect();
         named.join(", ")
     }
@@ -1027,7 +1030,7 @@ fn progress() {
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
                     if shown.take().is_some() {
-                        crate::overlay::hide_top();
+                        crate::overlay::hide_bottom_right();
                     }
                     continue;
                 }
@@ -1036,7 +1039,7 @@ fn progress() {
             }
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+                crate::overlay::show_at_bottom_right(progress_panel(made, of, loading_cache));
             }
         }
     });
@@ -1046,13 +1049,14 @@ fn progress() {
     }
 }
 
-/// The progress panel: the count, and a bar under it.
+/// The progress panel: percentage, count, and a bar under it.
 fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 40;
     let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
     let title = larp_core::i18n::text(key);
-    let count = format!("{made} / {of}");
+    let pct = if of == 0 { 100 } else { ((made * 100) / of).min(100) };
+    let count = format!("{pct}%  {made}/{of}");
     let count_w = larp_core::i18n::display_width(&count) as u16;
     let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
     Panel {
@@ -1579,7 +1583,9 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
-            container: Default::default(),
+            container_len: 0,
+            container: std::sync::RwLock::new(None),
+            on_disk: std::sync::atomic::AtomicBool::new(true),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         });

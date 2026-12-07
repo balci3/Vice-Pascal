@@ -218,18 +218,39 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
-fn give(kind: usize, heap: usize, at: u64, len: u64) {
+fn give(kind: Kind, heap: usize, at: u64, len: u64) {
     put_back(kind, heap, at, len);
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Whether an empty 128 MiB heap of `kind` should be retained as the kind's
+/// single spare when all its pieces are free.
+///
+/// `Kind::ReadBack` never retains an empty spare; `Kind::Card` drops its
+/// empty spare when card memory is over target or the card's budget is at or
+/// below [`crate::cardmem::TIGHT_BUDGET`] (12 GiB).
+fn keep_empty_spare(kind: Kind, over_target: bool, budget: Option<u64>) -> bool {
+    match kind {
+        Kind::ReadBack => false,
+        Kind::Card => !over_target && !budget.is_some_and(|b| b <= crate::cardmem::TIGHT_BUDGET),
+        Kind::Upload | Kind::Shared => true,
+    }
+}
+
 /// A piece free again: joined with the free pieces beside it. A heap it
-/// leaves empty is released unless it is its kind's spare (module comment,
-/// "Heaps go back").
-fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+/// leaves empty is released unless it is its kind's spare and
+/// [`keep_empty_spare`] allows keeping one (module comment, "Heaps go back").
+fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
+    let keep_spare = match kind {
+        Kind::Card => {
+            let figs = crate::cardmem::figures();
+            keep_empty_spare(kind, figs.is_some_and(|f| f.used > f.target()), figs.map(|f| f.budget))
+        }
+        _ => keep_empty_spare(kind, false, None),
+    };
     let released = {
         let mut pools = pools();
-        let pool = &mut pools[kind];
+        let pool = &mut pools[kind as usize];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free_bytes += len;
         if let Some((&before, &n)) = h.free.range(..at).next_back()
@@ -245,7 +266,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         }
         h.free.insert(at, len);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && (!keep_spare || other_empty()) {
             pool.heaps[heap].take()
         } else {
             None
@@ -253,8 +274,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(kind.place(), HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -316,7 +336,7 @@ impl Piece {
             // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
             crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
-            give(piece.kind as usize, piece.heap, piece.at, piece.len);
+            give(piece.kind, piece.heap, piece.at, piece.len);
         }
         left
     }
@@ -355,7 +375,7 @@ pub(crate) fn buffer(
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
-        give(kind as usize, number, at, len);
+        give(kind, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -431,7 +451,7 @@ impl Tiles {
 impl Drop for Tiles {
     fn drop(&mut self) {
         crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
-        put_back(self.kind as usize, self.number, self.at, self.len);
+        put_back(self.kind, self.number, self.at, self.len);
     }
 }
 
@@ -458,4 +478,29 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn spare_heap_retention_policy_per_kind() {
+        // ReadBack never retains an empty spare heap.
+        assert!(!keep_empty_spare(Kind::ReadBack, false, Some(24 * GIB)));
+        assert!(!keep_empty_spare(Kind::ReadBack, false, None));
+
+        // Card drops its empty spare when over target or budget <= 12 GiB.
+        assert!(!keep_empty_spare(Kind::Card, true, Some(24 * GIB)));
+        assert!(!keep_empty_spare(Kind::Card, false, Some(10 * GIB)));
+        assert!(!keep_empty_spare(Kind::Card, false, Some(12 * GIB)));
+        assert!(keep_empty_spare(Kind::Card, false, Some(16 * GIB)));
+        assert!(keep_empty_spare(Kind::Card, false, None));
+
+        // Upload and Shared still retain one empty spare.
+        assert!(keep_empty_spare(Kind::Upload, true, Some(10 * GIB)));
+        assert!(keep_empty_spare(Kind::Shared, true, Some(10 * GIB)));
+    }
 }

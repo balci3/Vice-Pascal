@@ -110,6 +110,7 @@ mod counted;
 pub mod host;
 mod lower;
 mod made;
+mod mesh_vs;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -123,12 +124,18 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use lower::{
+    host_emulates_mesh, host_supports_barycentrics, host_uses_wave32, set_host_barycentrics,
+    set_host_emulates_mesh, set_host_max_wave,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE,
+    SLOT_FAULTS, SLOT_MEMORY, SLOT_MESH_ARGS, SLOT_MESH_COUNTERS, SLOT_MESH_INDICES, SLOT_MESH_VERTS,
+    SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE,
+    USER_MEMORY_BASE, USER_MESH_MAX_INDICES, USER_MESH_MAX_VERTS, USER_QUAD_MASK, USER_VIEW_ADDRESS,
+    USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit,
+    set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -287,10 +294,14 @@ pub struct HostShader {
     /// is no raw shader view's. With
     /// [`EVERY_ENTRY`] for the entry: any entry of the table (it reaches
     /// the table for such a use at a place its code does not fix). At
-    /// every other entry the host may name a buffer view's bytes where they
+    /// Every other entry the host may name a buffer view's bytes where they
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// For emulated mesh shaders (`host_emulates_mesh()`): synthetic pass-through
+    /// vertex shader DXIL reading from `t<SLOT_MESH_VERTS>`, and vertex stride in bytes.
+    pub mesh_emul_vs: Vec<u8>,
+    pub mesh_vertex_stride: u32,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -391,6 +402,8 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
+        mesh_emul_vs: Vec::new(),
+        mesh_vertex_stride: 0,
     })
 }
 
@@ -1024,6 +1037,8 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        mesh_emul_vs: l.mesh_emul_vs,
+        mesh_vertex_stride: l.mesh_vertex_stride,
     };
     Ok((shader, wave_size))
 }

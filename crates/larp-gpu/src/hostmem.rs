@@ -97,10 +97,13 @@ pub(crate) enum Pool {
     /// (`crate::poolheap`); without sharing those copies are with the
     /// texture objects and the title memory copies.
     AliasPool,
+    /// Shared fixed-cap ring buffer for Mesh Shader compute emulation on
+    /// pre-mesh GPUs (`crate::mesh_emul`).
+    MeshEmul,
 }
 
 /// Every pool, in [`Pool`]'s order.
-pub(crate) const POOLS: [Pool; 13] = [
+pub(crate) const POOLS: [Pool; 14] = [
     Pool::Streamed,
     Pool::Textures,
     Pool::Copies,
@@ -114,6 +117,7 @@ pub(crate) const POOLS: [Pool; 13] = [
     Pool::ReadBack,
     Pool::Diagnostics,
     Pool::AliasPool,
+    Pool::MeshEmul,
 ];
 const N: usize = POOLS.len();
 
@@ -134,6 +138,7 @@ impl Pool {
             Pool::ReadBack => ("pool.read_back", "read-backs"),
             Pool::Diagnostics => ("pool.diagnostics", "diagnostics"),
             Pool::AliasPool => ("pool.alias_pool", "alias pool, shared"),
+            Pool::MeshEmul => ("pool.mesh_emul", "mesh emul ring"),
         };
         larp_core::i18n::lookup(key).unwrap_or(fallback)
     }

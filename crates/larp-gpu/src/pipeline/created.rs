@@ -284,7 +284,35 @@ fn write_records<'a>(
 }
 
 fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Result<u64> {
-    append(path, whole, SHADERS_TAG, shaders.iter().map(|shader| shader.container.as_slice()))
+    let mut out = buffered_writer(open_at(path, whole)?);
+    let end = write_shader_records(&mut out, whole, shaders).and_then(|end| {
+        out.flush()?;
+        Ok(end)
+    });
+    let (file, _) = out.into_parts();
+    let end = end?;
+    file.sync_data()?;
+    Ok(end)
+}
+
+fn write_shader_records(out: &mut impl Write, mut whole: u64, shaders: &[Arc<Shader>]) -> io::Result<u64> {
+    if whole == 0 {
+        out.write_all(SHADERS_TAG)?;
+        whole = SHADERS_TAG.len() as u64;
+    }
+    for shader in shaders {
+        let written = shader.with_container(|body| {
+            let len = u32::try_from(body.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pipeline catalog record exceeds u32 length"))?;
+            out.write_all(&len.to_le_bytes())?;
+            out.write_all(body)?;
+            Ok::<u64, io::Error>(4 + u64::from(len))
+        });
+        if let Some(res) = written {
+            whole += res?;
+        }
+    }
+    Ok(whole)
 }
 
 /// Appends what was put aside and the files lack: the containers first,
@@ -334,14 +362,21 @@ fn save_to(
             }
         },
     };
-    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
+    let (already_on_disk, new_shaders): (Vec<_>, Vec<_>) =
+        fresh_shaders.into_iter().partition(|s| disk.shaders.contains(&s.hash));
+    for s in &already_on_disk {
+        s.mark_on_disk();
+    }
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
     if !new_shaders.is_empty() {
         match append_shaders(&dir.join(SHADERS_FILE), disk.shaders_whole, &new_shaders) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
-                disk.shaders.extend(new_shaders.iter().map(|s| s.hash.clone()));
+                for s in &new_shaders {
+                    disk.shaders.insert(s.hash.clone());
+                    s.mark_on_disk();
+                }
             }
             Err(e) => {
                 put_back(new_shaders, new, new_quads);
@@ -452,7 +487,14 @@ impl<'a> ListedShaders<'a> {
 
     pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
         let (full, bytes, held) = self.0.get_mut(short)?;
-        Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
+        Some(
+            held.get_or_insert_with(|| {
+                let shader = super::shader_hashed(stage, bytes, *full);
+                shader.mark_on_disk();
+                shader
+            })
+            .clone(),
+        )
     }
 }
 

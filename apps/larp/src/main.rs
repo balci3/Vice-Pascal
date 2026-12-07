@@ -154,6 +154,12 @@ enum Command {
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
+    /// Offline pipeline precompiler: builds listed pipelines into the cache before play.
+    Precompile {
+        /// Number of parallel worker threads (defaults to CPU count, capped at 8).
+        #[arg(long, value_name = "N")]
+        jobs: Option<usize>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -238,6 +244,25 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
+        Command::Precompile { jobs } => {
+            let cfg = larp_core::Config::load()?;
+            larp_hle::modules::d3d12x::use_shader_cache(
+                cfg.cache_subdir("shaders")?,
+                cfg.cache_subdir("pipelines")?,
+            );
+            larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+            let jobs = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get().min(8)));
+            let done = larp_hle::modules::d3d12x::precompile::pipelines(jobs).map_err(anyhow::Error::msg)?;
+            println!(
+                "precompile: {} pipelines in {:.0} s ({:.0}/s): {} compiled, {} cached",
+                done.pipelines,
+                done.seconds,
+                done.pipelines as f64 / done.seconds.max(0.001),
+                done.compiled,
+                done.cached
+            );
+            Ok(())
+        }
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
             let own = std::env::current_exe()

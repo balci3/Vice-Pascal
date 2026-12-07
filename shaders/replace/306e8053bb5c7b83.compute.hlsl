@@ -1,3 +1,29 @@
+#ifdef LARP_NO_RT
+// No-RT fallback: inline ray queries replaced by stubs that always report a miss (GPU without DXR 1.1).
+struct NoRtAS { uint unused; };
+template<uint QueryFlags> struct NoRtQuery {
+    void TraceRayInline(NoRtAS as, uint flags, uint mask, RayDesc ray) {}
+    bool Proceed() { return false; }
+    void Abort() {}
+    void CommitNonOpaqueTriangleHit() {}
+    uint CommittedStatus() { return 0u; }
+    float CommittedRayT() { return 0.0f; }
+    bool CommittedTriangleFrontFace() { return false; }
+    float2 CommittedTriangleBarycentrics() { return float2(0.0f, 0.0f); }
+    uint CommittedInstanceContributionToHitGroupIndex() { return 0u; }
+    uint CommittedInstanceIndex() { return 0u; }
+    uint CommittedGeometryIndex() { return 0u; }
+    uint CommittedPrimitiveIndex() { return 0u; }
+    float CandidateTriangleRayT() { return 0.0f; }
+    bool CandidateTriangleFrontFace() { return false; }
+    uint CandidateInstanceContributionToHitGroupIndex() { return 0u; }
+    uint CandidateGeometryIndex() { return 0u; }
+    uint CandidateInstanceID() { return 0u; }
+    uint CandidatePrimitiveIndex() { return 0u; }
+};
+#define RayQuery NoRtQuery
+#define RaytracingAccelerationStructure NoRtAS
+#endif
 // 306e8053bb5c7b83, compute: ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning_WithFar.
 //
 // The layer's translation of the console program with its walks left in, turned into HLSL
@@ -97,11 +123,23 @@ cbuffer _44_46 : register(b0, space0)
 
 
 // The host top level of structure view 0 (306e8053bb5c7b83.compute.views: table at root parameter 1, dword 8; sites 1, 3).
+#ifdef LARP_NO_RT
+static NoRtAS scene0;
+#else
 RaytracingAccelerationStructure scene0 : register(t248, space1);
+#endif
 // The host top level of structure view 1 (table at root parameter 1, dword 24; site 2).
+#ifdef LARP_NO_RT
+static NoRtAS scene1;
+#else
 RaytracingAccelerationStructure scene1 : register(t249, space1);
+#endif
 // The host top level of structure view 2 (table at root parameter 1, dword 48; sites 4, 5).
+#ifdef LARP_NO_RT
+static NoRtAS scene2;
+#else
 RaytracingAccelerationStructure scene2 : register(t250, space1);
+#endif
 // The queries of sites 1 to 5.
 static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _q1;
 static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _q2;

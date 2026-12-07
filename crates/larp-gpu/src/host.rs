@@ -65,8 +65,100 @@ thread_local! {
     static TARGET_VIEWS: std::cell::OnceCell<TargetViews> = const { std::cell::OnceCell::new() };
 }
 
+/// Host D3D12 hardware capabilities queried once at device creation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HostCaps {
+    pub(crate) mesh_shaders: bool,
+    pub(crate) emulates_mesh: bool,
+    pub(crate) barycentrics: bool,
+    pub(crate) atomic64_typed: bool,
+    pub(crate) atomic64_heap: bool,
+    pub(crate) shader_model: u32,
+}
+
+impl HostCaps {
+    /// Queries D3D12 feature support on `device` once at startup.
+    fn query(device: &ID3D12Device) -> Self {
+        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        // SAFETY: queries D3D12 options3 into zeroed struct of exact size.
+        let bary_ok = unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS3,
+                    (&raw mut o3).cast(),
+                    size_of_val(&o3) as u32,
+                )
+                .is_ok()
+        };
+        let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        // SAFETY: queries D3D12 options7 into zeroed struct of exact size.
+        let mesh_ok = unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS7,
+                    (&raw mut o7).cast(),
+                    size_of_val(&o7) as u32,
+                )
+                .is_ok()
+        };
+        let mut o9 = D3D12_FEATURE_DATA_D3D12_OPTIONS9::default();
+        // SAFETY: queries D3D12 options9 into zeroed struct of exact size.
+        let o9_ok = unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS9,
+                    (&raw mut o9).cast(),
+                    size_of_val(&o9) as u32,
+                )
+                .is_ok()
+        };
+        let mut o11 = D3D12_FEATURE_DATA_D3D12_OPTIONS11::default();
+        // SAFETY: queries D3D12 options11 into zeroed struct of exact size.
+        let o11_ok = unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS11,
+                    (&raw mut o11).cast(),
+                    size_of_val(&o11) as u32,
+                )
+                .is_ok()
+        };
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_6,
+        };
+        // SAFETY: queries highest supported shader model into struct of exact size.
+        let sm_ok = unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_SHADER_MODEL,
+                    (&raw mut model).cast(),
+                    size_of_val(&model) as u32,
+                )
+                .is_ok()
+        };
+        let shader_model = if sm_ok { model.HighestShaderModel.0 as u32 } else { 0 };
+        let disable_bary = std::env::var_os("LARP_DISABLE_BARYCENTRICS").is_some_and(|v| v != "0");
+        let barycentrics = !disable_bary && bary_ok && o3.BarycentricsSupported.as_bool();
+        let mesh_shaders = mesh_ok
+            && o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+            && shader_model >= D3D_SHADER_MODEL_6_6.0 as u32;
+        let disable_emul = std::env::var_os("LARP_DISABLE_MESH_EMUL").is_some_and(|v| v != "0");
+        let force_emul = std::env::var_os("LARP_FORCE_MESH_EMUL").is_some_and(|v| v != "0");
+        let emulates_mesh = force_emul || (!mesh_shaders && !disable_emul);
+        Self {
+            mesh_shaders,
+            emulates_mesh,
+            barycentrics,
+            atomic64_typed: o9_ok && o9.AtomicInt64OnTypedResourceSupported.as_bool(),
+            atomic64_heap: o11_ok && o11.AtomicInt64OnDescriptorHeapResourceSupported.as_bool(),
+            shader_model,
+        }
+    }
+}
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
+    caps: HostCaps,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
     /// Each queue's fence, signalled behind what goes to it.
@@ -1613,7 +1705,6 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// The process's private bytes (around the making of lists).
-#[cfg(feature = "diagnostics")]
 pub(crate) fn private_bytes() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -1938,6 +2029,18 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        let caps = HostCaps::query(&device);
+        larp_shader::emit::set_host_barycentrics(caps.barycentrics);
+        larp_shader::emit::set_host_emulates_mesh(caps.emulates_mesh);
+        tracing::info!(
+            mesh_shaders = caps.mesh_shaders,
+            emulates_mesh = caps.emulates_mesh,
+            barycentrics = caps.barycentrics,
+            atomic64_typed = caps.atomic64_typed,
+            atomic64_heap = caps.atomic64_heap,
+            shader_model = format_args!("{:#x}", caps.shader_model),
+            "host device: capabilities"
+        );
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -1973,6 +2076,7 @@ fn create() -> windows::core::Result<Host> {
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
+            caps,
             queues: [queue, compute],
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
@@ -3633,7 +3737,7 @@ impl Deferred {
 /// through `crate::list`'s idle ones; rtoff1 had 887 alive), and bounds
 /// what clearing a map costs (it walks the map's whole capacity). Not
 /// measured: how large lists' containers grow.
-pub(crate) const KEEP_BYTES: usize = 256 << 10;
+pub(crate) const KEEP_BYTES: usize = 64 << 10;
 
 /// The per-list maps' and sets' hasher: their keys are pointers,
 /// addresses and small numbers the layer makes, each mixed once
@@ -3938,7 +4042,7 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
-const LATE_MOST: usize = 256;
+const LATE_MOST: usize = 512;
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -6156,39 +6260,24 @@ fn hand_back(back: &[Declared]) {
 }
 
 impl Host {
+    /// Hardware capabilities of the host D3D12 device.
+    #[allow(dead_code)]
+    pub(crate) fn caps(&self) -> HostCaps {
+        self.caps
+    }
+
+    /// Whether mesh shaders are emulated via compute + pass-through VS.
+    pub(crate) fn emulates_mesh(&self) -> bool {
+        self.caps.emulates_mesh
+    }
+
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
     pub(crate) fn mesh_shaders(&self) -> bool {
-        static MESH: OnceLock<bool> = OnceLock::new();
-        *MESH.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
-            let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
-                HighestShaderModel: D3D_SHADER_MODEL_6_6,
-            };
-            // SAFETY: each query writes its own structure of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS7,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-                    && self
-                        .device
-                        .CheckFeatureSupport(
-                            D3D12_FEATURE_SHADER_MODEL,
-                            (&raw mut model).cast(),
-                            size_of_val(&model) as u32,
-                        )
-                        .is_ok()
-            };
-            let mesh = ok
-                && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
-                && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
-            tracing::info!(supported = mesh, "host device: mesh shaders");
-            mesh
-        })
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        let mesh = self.caps.mesh_shaders;
+        LOGGED.call_once(|| tracing::info!(supported = mesh, "host device: mesh shaders"));
+        mesh
     }
 
     /// The host device as `ID3D12Device10` if it reports relaxed format
@@ -13177,7 +13266,9 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
+        // Keep the swap chain at the title's output resolution (`own`) instead of expanding
+        // to 4K for the UI plane: eliminates the 4K stretch pass and saves ~100-120 MB VRAM.
+        let (width, height) = own;
         if larp_core::NATIVE_OUTPUT.get() == Some(&own) {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
