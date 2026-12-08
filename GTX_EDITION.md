@@ -30,10 +30,17 @@ Experimental fork of `larp` focused on bringing up **non-RT / non-Mesh-Shader GP
 - **NVIDIA Reflex Default Off (`reflex.rs`):** Defaults to `Off` (auto-enables when DLSS Frame Generation requires it).
 - **Optional Half-Rate Shadow Maps (`LARP_HALF_SHADOW=1`):** Updates square depth-only shadow maps every other frame (off by default).
 
-## Honest Benchmark & Limitations (GTX 1080 Ti, 720p output, FSR ultra-performance internal 432x240)
-- **Cutscenes / indoor scenes (~2,000–5,000 draws/frame):** `20–44 FPS` (`23–50 ms`).
-- **Open world (~6,000–12,000 draws/frame):** `12–22 FPS` (`45–84 ms`) — after the indirect mesh-emul batching; still GPU-bound on Pascal.
-- **Remaining non-RT visual artifacts** (white floor speckles, backlight blowout in the bank, eye/glass glare, character blotches) trace to the screen-probe gather family running console BVH walks against structures nothing builds; tracked for v1.2.
+### 5. No-RT GI & Hit-Record Surgery (v1.2)
+- **Clean-miss ambient:** under `LARP_NO_RT` the probe-gather shaders store a bounded uniform ambient (`0.35`) instead of re-reading the miss record as a fake hit (geometry index 16383 -> random texels / white 1.0 fallback). Removes floor speckles, backlight blowout, eye/glass glare and character blotches while keeping interiors lit (skipping these shaders entirely makes interiors pitch-black — they are the only indoor light source).
+- **Full invalid sentinel hit records:** dword0 = half `-1` t with geometry/barycentrics 0, dword1 = kind `1023` only, dword2 = flags 0, across the gather and reflection-trace families, so native deferred/reflection consumers never re-read a miss as a hit.
+- **Neighbor-voxel ambient fill:** the eight neighbor voxels of each probe cell receive the same ambient radiance under no-rt, so the native GI cache never blends an uninitialized (black) neighbor — kills the boiling black dither clusters on object/character edges.
+- **Diagnosis launchers:** `series-s-deney*.cmd` (`LARP_LEAVE_OUT` A/B lists) isolate the reflection / deferred-gather / shadow families; the fixes above were applied only to families confirmed by those A/B runs.
+
+## Honest Benchmark & Limitations (GTX 1080 Ti, 720p output; FSR ultra-performance internal 432x240, balanced ~742x418, quality ~853x480)
+- **Cutscenes / indoor scenes (~2,000–5,000 draws/frame):** `20–44 FPS` at ultra-performance; `16–30 FPS` at quality (the clarity trade).
+- **Open world (~6,000–12,000 draws/frame):** `12–22 FPS` at ultra-performance; `~15–20 FPS` at quality — GPU-bound on Pascal after the indirect mesh-emul batching.
+- **v1.2 fixed:** white floor speckles, backlight blowout, eye/glass glare, character blotches and the boiling black dither clusters (clean-miss ambient + sentinel records + neighbor fill).
+- **Remaining (cosmetic, resolution-bound):** fine temporal dither on posters/walls and exterior mosaic at low internal resolution (native GI temporal + FSR). Shrinks as internal resolution rises (quality, or 1080p output + quality); not a stability issue.
 - **Hardware Mesh Shader + DXR 1.1 GPUs (RTX 20/30/40/50, RX 6000/7000+):** Bypass software mesh emulation and `no-rt` fallbacks automatically while benefiting from `larp precompile`, native swap chain, and thread/frame-pacing improvements.
 
 ## Build
