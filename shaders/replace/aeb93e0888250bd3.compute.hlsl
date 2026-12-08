@@ -3771,6 +3771,12 @@ void comp_main()
                     uint _4218 = asuint(asfloat(view_shifts.Load<uint>((min((min(_4208, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                     uint _4219 = 1416u + _4218;
                     uint _4227 = asuint(asfloat(heap_ByteAddressBuffer(_4209).Load<uint>((min(((_4219 < _4218) ? 1416u : _4219), 2147483584u) >> 2u) * 4 + 0)));
+#ifdef LARP_NO_RT
+                    // iter7: clean-miss ambient (see 3592426e3e9142d8); non-WithFar gather trio.
+                    _4198 = 1043542835u; // 0.35f
+                    _4199 = 1043542835u;
+                    _4201 = 1043542835u;
+#endif
                     float _4237 = (((1023680776u | _4199) & 2147483647u) == 0u) ? asfloat(1023680776u & _4199) : max(0.0322580635547637939453125f, asfloat(_4199));
                     float _4245 = (((1023680776u | _4201) & 2147483647u) == 0u) ? asfloat(1023680776u & _4201) : max(0.0322580635547637939453125f, asfloat(_4201));
                     float _4253 = (((1023680776u | _4198) & 2147483647u) == 0u) ? asfloat(1023680776u & _4198) : max(0.0322580635547637939453125f, asfloat(_4198));
@@ -4582,9 +4588,16 @@ void comp_main()
                         uint _5863 = ((_5107 * _329) + _323) + ((_5107 * _338) * _5107);
                         uint _5878 = (_5863 << 1u) + _5863;
                         uint _5890 = min(asuint(asfloat(table_lists.Load<uint>((min((((_99 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
+#ifdef LARP_NO_RT
+                        // iter7: full invalid sentinel record on miss (see 3592426e3e9142d8).
+                        heap_RWBuffer_float4(_5890)[min(_5878, 134217727u)] = asfloat(48128u).xxxx;
+                        heap_RWBuffer_float4(_5890)[min((1u + _5878), 134217727u)] = asfloat(1023u).xxxx;
+                        heap_RWBuffer_float4(_5890)[min((2u + _5878), 134217727u)] = 0.0f.xxxx;
+#else
                         heap_RWBuffer_float4(_5890)[min(_5878, 134217727u)] = asfloat((((_2097 << 27u) | ((0u != _2098) ? 32768u : 0u)) | (uint((_5843 == 0.0f) ? 0.0f : _5844) << 16u)) | (32767u & ((_5779 & 4294901760u) | ((((_5791 > 2139095040u) ? (((_5791 >> 13u) & 1023u) | 32256u) : ((_5791 < 947912704u) ? (_5816 + (((_5815 >> _5817) & 1u) & (uint((_5815 & ((1u << _5817) - 1u)) != 0u) | (_5816 & 1u)))) : ((_5791 == 2139095040u) ? 31744u : ((_5799 >= 31744u) ? 31744u : _5799)))) | ((_2124 >> 16u) & 32768u)) & 65535u)))).xxxx;
                         heap_RWBuffer_float4(_5890)[min((1u + _5878), 134217727u)] = asfloat(((_2102 << 17u) | (130048u & (_2099 << 10u))) | (1023u & _2100)).xxxx;
                         heap_RWBuffer_float4(_5890)[min((2u + _5878), 134217727u)] = asfloat((((uint((_5781 == 0.0f) ? 0.0f : _5782) | (_5232 ? 2147483648u : 0u)) | (268433408u & (_2101 << 11u))) | ((0u != _5038) ? 268435456u : 0u)) | (_5233 ? 1073741824u : 0u)).xxxx;
+#endif
                         return;
                     }
                 }

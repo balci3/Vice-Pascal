@@ -1390,6 +1390,12 @@ void comp_main()
                     uint _2044 = 1008u + _2043;
                     uint _2053 = 1012u + _2043;
                     uint _2061 = asuint(asfloat(heap_ByteAddressBuffer(_2034).Load<uint>((min(((_2053 < _2043) ? 1012u : _2053), 2147483584u) >> 2u) * 4 + 0)));
+#ifdef LARP_NO_RT
+                    // iter7: clean-miss ambient (see 3592426e3e9142d8); non-WithFar gather trio.
+                    _2023 = 1043542835u; // 0.35f
+                    _2024 = 1043542835u;
+                    _2025 = 1043542835u;
+#endif
                     float _2071 = (((1023680776u | _2023) & 2147483647u) == 0u) ? asfloat(1023680776u & _2023) : max(0.0322580635547637939453125f, asfloat(_2023));
                     float _2079 = (((1023680776u | _2024) & 2147483647u) == 0u) ? asfloat(1023680776u & _2024) : max(0.0322580635547637939453125f, asfloat(_2024));
                     float _2087 = (((1023680776u | _2025) & 2147483647u) == 0u) ? asfloat(1023680776u & _2025) : max(0.0322580635547637939453125f, asfloat(_2025));
@@ -1641,9 +1647,16 @@ void comp_main()
                     uint _2458 = _2451 - 1u;
                     uint _2505 = (_523 << 1u) + _523;
                     uint _2519 = min(asuint(asfloat(table_lists.Load<uint>((min((((_95 + 192u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
+#ifdef LARP_NO_RT
+                    // iter7: full invalid sentinel record on miss (see 3592426e3e9142d8).
+                    heap_RWBuffer_float4(_2519)[min(_2505, 134217727u)] = asfloat(48128u).xxxx;
+                    heap_RWBuffer_float4(_2519)[min((1u + _2505), 134217727u)] = asfloat(1023u).xxxx;
+                    heap_RWBuffer_float4(_2519)[min((2u + _2505), 134217727u)] = 0.0f.xxxx;
+#else
                     heap_RWBuffer_float4(_2519)[min(_2505, 134217727u)] = asfloat((((uint((_2420 == 0.0f) ? 0.0f : _2421) << 16u) | ((0u != _1098) ? 32768u : 0u)) | (_1097 << 27u)) | (32767u & ((_1094 & 4294901760u) | ((((_2432 > 2139095040u) ? (((_2432 >> 13u) & 1023u) | 32256u) : ((_2432 < 947912704u) ? (_2457 + (((_2456 >> _2458) & 1u) & (uint((_2456 & ((1u << _2458) - 1u)) != 0u) | (_2457 & 1u)))) : ((_2432 == 2139095040u) ? 31744u : ((_2440 >= 31744u) ? 31744u : _2440)))) | ((_1096 >> 16u) & 32768u)) & 65535u)))).xxxx;
                     heap_RWBuffer_float4(_2519)[min((1u + _2505), 134217727u)] = asfloat(((1023u & _1099) | _1101) | _1103).xxxx;
                     heap_RWBuffer_float4(_2519)[min((2u + _2505), 134217727u)] = asfloat(((((_1100 << 11u) & 268433408u) | uint((_2425 == 0.0f) ? 0.0f : _2426)) | ((0u != _1102) ? 2147483648u : 0u)) | ((0u != _2166) ? 1073741824u : 0u)).xxxx;
+#endif
                 }
                 _2653 = _2769;
             }
