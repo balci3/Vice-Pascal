@@ -7375,6 +7375,15 @@ void comp_main()
                         _5536 = 0u;
                         _5537 = 0u;
                     }
+#ifdef LARP_NO_RT
+                    // Clean-miss ambient (v1.2): see 3592426e3e9142d8. Under no-rt every probe
+                    // ray misses and the miss record would evaluate garbage material radiance
+                    // (random texels / white 1.0 fallback). Bounded uniform ambient instead;
+                    // the sample count keeps the evaluation path's value. 0.5f = tuning knob.
+                    _5533 = 1056964608u; // 0.5f R
+                    _5534 = 1056964608u; // 0.5f G
+                    _5536 = 1056964608u; // 0.5f B
+#endif
                     float _5548 = max(0.0322580635547637939453125f, asfloat(_5533));
                     float _5556 = max(0.0322580635547637939453125f, asfloat(_5534));
                     float _5564 = max(0.0322580635547637939453125f, asfloat(_5536));
@@ -8184,7 +8193,12 @@ void comp_main()
                     uint hslot_5_224 = min(slot_5_224, NULL_SLOT);
                     RWBuffer<float4> rwbuf_5_224 = heap_RWBuffer_float4(hslot_5_224);
                     rwbuf_5_224[min(_7036, 134217727u)] = asfloat((((_4087 << 27u) | ((0u != _4089) ? 32768u : 0u)) | (uint(_7003) << 16u)) | (32767u & ((_6889 & 4294901760u) | ((((_6950 > 2139095040u) ? (((_6950 >> 13u) & 1023u) | 32256u) : ((_6950 < 947912704u) ? (_6975 + (((_6974 >> _6976) & 1u) & (uint((_6974 & ((1u << _6976) - 1u)) != 0u) | (_6975 & 1u)))) : ((_6950 == 2139095040u) ? 31744u : ((_6958 >= 31744u) ? 31744u : _6958)))) | ((_4113 >> 16u) & 32768u)) & 65535u)))).xxxx;
+#ifdef LARP_NO_RT
+                    // v1.2 iter2: kind-only dword1 on miss records (see 3592426e3e9142d8).
+                    rwbuf_5_224[min((1u + _7036), 134217727u)] = asfloat(1023u & _4095).xxxx;
+#else
                     rwbuf_5_224[min((1u + _7036), 134217727u)] = asfloat(((_4098 << 17u) | (130048u & (_4090 << 10u))) | (1023u & _4095)).xxxx;
+#endif
                     float _7062 = asfloat(_6888);
                     uint slot_5_480 = asuint(asfloat(table_lists.Load<uint>(((_97 + 480u) >> 5u) << 2u)));
                     uint hslot_5_480 = min(slot_5_480, NULL_SLOT);

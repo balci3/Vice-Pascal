@@ -8253,6 +8253,19 @@ void comp_main()
                     }
                     uint _6330 = 1416u + shift_4_640;
                     uint _6338 = asuint(asfloat(raw_4_640.Load<uint>((_6330 >> 2u) * 4 + 0)));
+#ifdef LARP_NO_RT
+                    // Clean-miss ambient (v1.2): under no-rt every probe ray misses, and the
+                    // translated miss record (kind 0xffffffff, geometry index 16383) would be
+                    // re-read as a fake hit and evaluate garbage material radiance (random
+                    // texels or the white 1.0 fallback) -> floor speckles, backlight blowout,
+                    // eye/glass glare, character blotches. Store a bounded uniform ambient
+                    // instead; direct light and shadows come from the non-RT passes. The
+                    // sample count is left as the evaluation path set it, so the cache
+                    // transport behaves exactly as before. 0.5f is the tuning knob.
+                    _6310 = 1056964608u; // 0.5f R
+                    _6311 = 1056964608u; // 0.5f G
+                    _6312 = 1056964608u; // 0.5f B
+#endif
                     float _6348 = max(0.0322580635547637939453125f, asfloat(_6311));
                     float _6356 = max(0.0322580635547637939453125f, asfloat(_6312));
                     float _6364 = max(0.0322580635547637939453125f, asfloat(_6310));
@@ -9079,7 +9092,15 @@ void comp_main()
                         uint hslot_5_224 = min(slot_5_224, NULL_SLOT);
                         RWBuffer<float4> rwbuf_5_224 = heap_RWBuffer_float4(hslot_5_224);
                         rwbuf_5_224[min(_7994, 134217727u)] = asfloat((((_4172 << 27u) | ((0u != _4173) ? 32768u : 0u)) | (uint(_7968) << 16u)) | (32767u & ((_7892 & 4294901760u) | ((((_7908 > 2139095040u) ? (((_7908 >> 13u) & 1023u) | 32256u) : ((_7908 < 947912704u) ? (_7933 + (((_7932 >> _7934) & 1u) & (uint((_7932 & ((1u << _7934) - 1u)) != 0u) | (_7933 & 1u)))) : ((_7908 == 2139095040u) ? 31744u : ((_7916 >= 31744u) ? 31744u : _7916)))) | ((_4201 >> 16u) & 32768u)) & 65535u)))).xxxx;
+#ifdef LARP_NO_RT
+                        // v1.2 iter2: a miss record must not carry the fake-hit geometry/material
+                        // signature (geometry index + bit14): downstream shaders re-read it as a
+                        // hit and evaluate garbage (eye glare, character blotches, speckles).
+                        // Store kind-only dword1 so every consumer sees the invalid sentinel.
+                        rwbuf_5_224[min((1u + _7994), 134217727u)] = asfloat(1023u & _4181).xxxx;
+#else
                         rwbuf_5_224[min((1u + _7994), 134217727u)] = asfloat(((_4184 << 17u) | (130048u & (_4176 << 10u))) | (1023u & _4181)).xxxx;
+#endif
                         rwbuf_5_224[min((2u + _7994), 134217727u)] = asfloat(((((uint(_7894) | (_7345 ? 2147483648u : 0u)) | (268433408u & (_4183 << 11u))) | ((0u != _4182) ? 536870912u : 0u)) | ((0u != _7152) ? 268435456u : 0u)) | (_7346 ? 1073741824u : 0u)).xxxx;
                         return;
                     }

@@ -2893,6 +2893,15 @@ void comp_main()
                         uint _2811 = 1008u + shift_4_640;
                         uint _2820 = 1012u + shift_4_640;
                         uint _2828 = asuint(asfloat(raw_4_640.Load<uint>((_2820 >> 2u) * 4 + 0)));
+#ifdef LARP_NO_RT
+                        // Clean-miss ambient (v1.2): see 3592426e3e9142d8. Under no-rt every
+                        // probe ray misses and the miss record would evaluate garbage material
+                        // radiance (random texels / white 1.0 fallback). Bounded uniform
+                        // ambient instead; count keeps the evaluation path's value. 0.5f knob.
+                        _2791 = 1056964608u; // 0.5f R
+                        _2792 = 1056964608u; // 0.5f G
+                        _2794 = 1056964608u; // 0.5f B
+#endif
                         float _2838 = max(0.0322580635547637939453125f, asfloat(_2791));
                         float _2846 = max(0.0322580635547637939453125f, asfloat(_2792));
                         float _2854 = max(0.0322580635547637939453125f, asfloat(_2794));
@@ -3154,7 +3163,12 @@ void comp_main()
                         uint hslot_5_192 = min(slot_5_192, NULL_SLOT);
                         RWBuffer<float4> rwbuf_5_192 = heap_RWBuffer_float4(hslot_5_192);
                         rwbuf_5_192[min(_3283, 134217727u)] = asfloat((((uint(_3196) << 16u) | ((0u != _1868) ? 32768u : 0u)) | (_1863 << 27u)) | (32767u & ((_1862 & 4294901760u) | ((((_3203 > 2139095040u) ? (((_3203 >> 13u) & 1023u) | 32256u) : ((_3203 < 947912704u) ? (_3228 + (((_3227 >> _3229) & 1u) & (uint((_3227 & ((1u << _3229) - 1u)) != 0u) | (_3228 & 1u)))) : ((_3203 == 2139095040u) ? 31744u : ((_3211 >= 31744u) ? 31744u : _3211)))) | ((_1864 >> 16u) & 32768u)) & 65535u)))).xxxx;
+#ifdef LARP_NO_RT
+                        // v1.2 iter2: kind-only dword1 on miss records (see 3592426e3e9142d8).
+                        rwbuf_5_192[min((1u + _3283), 134217727u)] = asfloat(1023u & _1865).xxxx;
+#else
                         rwbuf_5_192[min((1u + _3283), 134217727u)] = asfloat((_1872 | (1023u & _1865)) | (_1867 << 17u)).xxxx;
+#endif
                         rwbuf_5_192[min((2u + _3283), 134217727u)] = asfloat(((((268433408u & (_1869 << 11u)) | ((0u != _1866) ? 536870912u : 0u)) | uint(_3190)) | ((0u != _1871) ? 2147483648u : 0u)) | ((0u != _2933) ? 1073741824u : 0u)).xxxx;
                     }
                     _3906 = _3905;
