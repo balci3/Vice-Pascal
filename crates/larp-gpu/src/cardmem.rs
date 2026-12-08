@@ -145,7 +145,15 @@ impl Figures {
     /// textures of the next frames take with no heap made. A sixteenth of
     /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        if self.budget <= TIGHT_BUDGET {
+            // Tight cards (11 GB): a larger reserve keeps the streamed heaps
+            // from asking the system for a new heap mid-burst (an allocation
+            // stall shows as a frame-time spike) and leaves headroom so the
+            // kept-texture trim does not thrash at the target.
+            (self.budget / 8).clamp(768 << 20, 2 << 30)
+        } else {
+            (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        }
     }
 }
 
