@@ -2897,10 +2897,10 @@ void comp_main()
                         // Clean-miss ambient (v1.2): see 3592426e3e9142d8. Under no-rt every
                         // probe ray misses and the miss record would evaluate garbage material
                         // radiance (random texels / white 1.0 fallback). Bounded uniform
-                        // ambient instead; count keeps the evaluation path's value. 0.5f knob.
-                        _2791 = 1056964608u; // 0.5f R
-                        _2792 = 1056964608u; // 0.5f G
-                        _2794 = 1056964608u; // 0.5f B
+                        // ambient instead; count keeps the evaluation path's value. 0.35f knob (iter4).
+                        _2791 = 1043542835u; // 0.5f R
+                        _2792 = 1043542835u; // 0.5f G
+                        _2794 = 1043542835u; // 0.5f B
 #endif
                         float _2838 = max(0.0322580635547637939453125f, asfloat(_2791));
                         float _2846 = max(0.0322580635547637939453125f, asfloat(_2792));

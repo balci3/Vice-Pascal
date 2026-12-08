@@ -8261,10 +8261,10 @@ void comp_main()
                     // eye/glass glare, character blotches. Store a bounded uniform ambient
                     // instead; direct light and shadows come from the non-RT passes. The
                     // sample count is left as the evaluation path set it, so the cache
-                    // transport behaves exactly as before. 0.5f is the tuning knob.
-                    _6310 = 1056964608u; // 0.5f R
-                    _6311 = 1056964608u; // 0.5f G
-                    _6312 = 1056964608u; // 0.5f B
+                    // transport behaves exactly as before. 0.35f is the tuning knob (iter4).
+                    _6310 = 1043542835u; // 0.5f R
+                    _6311 = 1043542835u; // 0.5f G
+                    _6312 = 1043542835u; // 0.5f B
 #endif
                     float _6348 = max(0.0322580635547637939453125f, asfloat(_6311));
                     float _6356 = max(0.0322580635547637939453125f, asfloat(_6312));
