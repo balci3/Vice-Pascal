@@ -7384,7 +7384,14 @@ void comp_main()
                     _5534 = 1043542835u; // 0.5f G
                     _5536 = 1043542835u; // 0.5f B
 #endif
-                    float _5548 = max(0.0322580635547637939453125f, asfloat(_5533));
+                    #ifdef LARP_NO_RT
+                    // NaN/Inf guard (v1.4): fold NaN to the clean-miss ambient, clamp
+                    // blowout to 1.0, so the GI cache record never packs garbage bits.
+                    _5533 = (isnan(asfloat(_5533)) || asfloat(_5533) > 1.0f) ? 1043542835u : _5533;
+                    _5534 = (isnan(asfloat(_5534)) || asfloat(_5534) > 1.0f) ? 1043542835u : _5534;
+                    _5536 = (isnan(asfloat(_5536)) || asfloat(_5536) > 1.0f) ? 1043542835u : _5536;
+#endif
+                     float _5548 = max(0.0322580635547637939453125f, asfloat(_5533));
                     float _5556 = max(0.0322580635547637939453125f, asfloat(_5534));
                     float _5564 = max(0.0322580635547637939453125f, asfloat(_5536));
                     uint _5579 = (_262 << 6u) + _142;

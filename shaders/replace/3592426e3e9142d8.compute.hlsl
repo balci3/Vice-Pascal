@@ -8307,7 +8307,15 @@ void comp_main()
                     _6311 = 1043542835u; // 0.5f G
                     _6312 = 1043542835u; // 0.5f B
 #endif
-                    float _6348 = max(0.0322580635547637939453125f, asfloat(_6311));
+                    #ifdef LARP_NO_RT
+                    // NaN/Inf guard (v1.4): traced radiance that overflowed or divided by
+                    // zero would pack garbage bits into the GI cache record -> sparkles.
+                    // Fold NaN to the clean-miss ambient, clamp blowout to 1.0; +-0 passes.
+                    _6310 = (isnan(asfloat(_6310)) || asfloat(_6310) > 1.0f) ? 1043542835u : _6310;
+                    _6311 = (isnan(asfloat(_6311)) || asfloat(_6311) > 1.0f) ? 1043542835u : _6311;
+                    _6312 = (isnan(asfloat(_6312)) || asfloat(_6312) > 1.0f) ? 1043542835u : _6312;
+#endif
+                     float _6348 = max(0.0322580635547637939453125f, asfloat(_6311));
                     float _6356 = max(0.0322580635547637939453125f, asfloat(_6312));
                     float _6364 = max(0.0322580635547637939453125f, asfloat(_6310));
                     precise float _6365 = 31.0f * _6348;

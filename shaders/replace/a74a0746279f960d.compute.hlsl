@@ -3082,7 +3082,14 @@ void comp_main()
                     _3439 = 1043542835u;
                     _3441 = 1043542835u;
 #endif
-                    float _3453 = (((1023680776u | _3438) & 2147483647u) == 0u) ? asfloat(1023680776u & _3438) : max(0.0322580635547637939453125f, asfloat(_3438));
+                    #ifdef LARP_NO_RT
+                    // NaN/Inf guard (v1.4): fold NaN to the clean-miss ambient, clamp
+                    // blowout to 1.0, so the GI cache record never packs garbage bits.
+                    _3438 = (isnan(asfloat(_3438)) || asfloat(_3438) > 1.0f) ? 1043542835u : _3438;
+                    _3439 = (isnan(asfloat(_3439)) || asfloat(_3439) > 1.0f) ? 1043542835u : _3439;
+                    _3441 = (isnan(asfloat(_3441)) || asfloat(_3441) > 1.0f) ? 1043542835u : _3441;
+#endif
+                     float _3453 = (((1023680776u | _3438) & 2147483647u) == 0u) ? asfloat(1023680776u & _3438) : max(0.0322580635547637939453125f, asfloat(_3438));
                     float _3461 = (((1023680776u | _3439) & 2147483647u) == 0u) ? asfloat(1023680776u & _3439) : max(0.0322580635547637939453125f, asfloat(_3439));
                     float _3469 = (((1023680776u | _3441) & 2147483647u) == 0u) ? asfloat(1023680776u & _3441) : max(0.0322580635547637939453125f, asfloat(_3441));
                     uint _3480 = min(asuint(asfloat(table_lists.Load<uint>((min((((_96 + 320u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);

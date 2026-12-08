@@ -3777,7 +3777,14 @@ void comp_main()
                     _4199 = 1043542835u;
                     _4201 = 1043542835u;
 #endif
-                    float _4237 = (((1023680776u | _4199) & 2147483647u) == 0u) ? asfloat(1023680776u & _4199) : max(0.0322580635547637939453125f, asfloat(_4199));
+                    #ifdef LARP_NO_RT
+                    // NaN/Inf guard (v1.4): fold NaN to the clean-miss ambient, clamp
+                    // blowout to 1.0, so the GI cache record never packs garbage bits.
+                    _4199 = (isnan(asfloat(_4199)) || asfloat(_4199) > 1.0f) ? 1043542835u : _4199;
+                    _4201 = (isnan(asfloat(_4201)) || asfloat(_4201) > 1.0f) ? 1043542835u : _4201;
+                    _4198 = (isnan(asfloat(_4198)) || asfloat(_4198) > 1.0f) ? 1043542835u : _4198;
+#endif
+                     float _4237 = (((1023680776u | _4199) & 2147483647u) == 0u) ? asfloat(1023680776u & _4199) : max(0.0322580635547637939453125f, asfloat(_4199));
                     float _4245 = (((1023680776u | _4201) & 2147483647u) == 0u) ? asfloat(1023680776u & _4201) : max(0.0322580635547637939453125f, asfloat(_4201));
                     float _4253 = (((1023680776u | _4198) & 2147483647u) == 0u) ? asfloat(1023680776u & _4198) : max(0.0322580635547637939453125f, asfloat(_4198));
                     precise float _4254 = 31.0f * _4237;
