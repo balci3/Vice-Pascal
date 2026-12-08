@@ -11637,9 +11637,16 @@ void comp_main()
                             uint _37275 = 1023u & _31333;
                             uint _37291 = (((uint((_37193 == 0.0f) ? 0.0f : _37194) << 16u) | (_31331 << 27u)) | ((0u != _37091) ? 32768u : 0u)) | (32767u & ((_37088 & 4294901760u) | ((((_37202 > 2139095040u) ? (((_37202 >> 13u) & 1023u) | 32256u) : ((_37202 < 947912704u) ? (_37224 + (((_37223 >> _37225) & 1u) & (uint((_37223 & ((1u << _37225) - 1u)) != 0u) | (_37224 & 1u)))) : ((_37202 == 2139095040u) ? 31744u : ((_37209 >= 31744u) ? 31744u : _37209)))) | ((_31954 >> 16u) & 32768u)) & 65535u)));
                             uint _37300 = min(asuint(asfloat(table_lists.Load<uint>((_37174 >> 2u) * 4 + 0))), NULL_SLOT);
+#ifdef LARP_NO_RT
+                            // v1.2 iter3: full invalid sentinel record on miss (see 3592426e3e9142d8).
+                            heap_RWBuffer_float4(_37300)[min(_37183, 134217727u)] = asfloat(48128u).xxxx;
+                            heap_RWBuffer_float4(_37300)[min((1u + _37183), 134217727u)] = asfloat(1023u).xxxx;
+                            heap_RWBuffer_float4(_37300)[min((2u + _37183), 134217727u)] = 0.0f.xxxx;
+#else
                             heap_RWBuffer_float4(_37300)[min(_37183, 134217727u)] = asfloat(_37291).xxxx;
                             heap_RWBuffer_float4(_37300)[min((1u + _37183), 134217727u)] = asfloat(((130048u & (_31344 << 10u)) | (_31335 << 17u)) | _37275).xxxx;
                             heap_RWBuffer_float4(_37300)[min((2u + _37183), 134217727u)] = asfloat(((((((0u != _31342) ? 2147483648u : 0u) | ((0u != _31339) ? 1073741824u : 0u)) | uint((_37187 == 0.0f) ? 0.0f : _37188)) | (268433408u & (_31338 << 11u))) | ((0u != _31337) ? 536870912u : 0u)) | ((0u != _37087) ? 268435456u : 0u)).xxxx;
+#endif
                             heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_172 + 416u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[min(uint(_37178), 134217727u)] = asfloat(_31332).xxxx;
                             _37315 = _37291;
                             _37316 = _37291;

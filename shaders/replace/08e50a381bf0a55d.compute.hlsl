@@ -5823,9 +5823,16 @@ void comp_main()
                                 uint _18058 = _18052 - 1u;
                                 uint _18090 = 268433408u & (_12175 << 11u);
                                 uint _18111 = min(asuint(asfloat(table_lists.Load<uint>((_17988 >> 2u) * 4 + 0))), NULL_SLOT);
+#ifdef LARP_NO_RT
+                                // v1.2 iter3: full invalid sentinel record on miss (see 3592426e3e9142d8).
+                                heap_RWBuffer_float4(_18111)[min(_17997, 134217727u)] = asfloat(48128u).xxxx;
+                                heap_RWBuffer_float4(_18111)[min((1u + _17997), 134217727u)] = asfloat(1023u).xxxx;
+                                heap_RWBuffer_float4(_18111)[min((2u + _17997), 134217727u)] = 0.0f.xxxx;
+#else
                                 heap_RWBuffer_float4(_18111)[min(_17997, 134217727u)] = asfloat((((uint((_18004 == 0.0f) ? 0.0f : _18005) << 16u) | (_12167 << 27u)) | ((0u != _17907) ? 32768u : 0u)) | (32767u & ((_17900 & 4294901760u) | ((((_18035 > 2139095040u) ? (((_18035 >> 13u) & 1023u) | 32256u) : ((_18035 < 947912704u) ? (_18057 + (((_18056 >> _18058) & 1u) & (uint((_18056 & ((1u << _18058) - 1u)) != 0u) | (_18057 & 1u)))) : ((_18035 == 2139095040u) ? 31744u : ((_18042 >= 31744u) ? 31744u : _18042)))) | ((_12792 >> 16u) & 32768u)) & 65535u)))).xxxx;
                                 heap_RWBuffer_float4(_18111)[min((1u + _17997), 134217727u)] = asfloat(((130048u & _18011) | (_12171 << 17u)) | (1023u & _12168)).xxxx;
                                 heap_RWBuffer_float4(_18111)[min((2u + _17997), 134217727u)] = asfloat((((((0u != _12177) ? 2147483648u : 0u) | ((0u != _12174) ? 1073741824u : 0u)) | uint((_17999 == 0.0f) ? 0.0f : _18000)) | _18090) | ((0u != _17903) ? 268435456u : 0u)).xxxx;
+#endif
                                 heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_169 + 448u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[min(uint(_17992), 134217727u)] = asfloat(_12166).xxxx;
                                 _18126 = _18011;
                                 _18127 = _18090;

@@ -9091,7 +9091,12 @@ void comp_main()
                         uint slot_5_224 = asuint(asfloat(table_lists.Load<uint>(((_100 + 224u) >> 5u) << 2u)));
                         uint hslot_5_224 = min(slot_5_224, NULL_SLOT);
                         RWBuffer<float4> rwbuf_5_224 = heap_RWBuffer_float4(hslot_5_224);
+#ifdef LARP_NO_RT
+                        // v1.2 iter3: full invalid sentinel on miss (half -1 t, geometry/bary 0).
+                        rwbuf_5_224[min(_7994, 134217727u)] = asfloat(48128u).xxxx;
+#else
                         rwbuf_5_224[min(_7994, 134217727u)] = asfloat((((_4172 << 27u) | ((0u != _4173) ? 32768u : 0u)) | (uint(_7968) << 16u)) | (32767u & ((_7892 & 4294901760u) | ((((_7908 > 2139095040u) ? (((_7908 >> 13u) & 1023u) | 32256u) : ((_7908 < 947912704u) ? (_7933 + (((_7932 >> _7934) & 1u) & (uint((_7932 & ((1u << _7934) - 1u)) != 0u) | (_7933 & 1u)))) : ((_7908 == 2139095040u) ? 31744u : ((_7916 >= 31744u) ? 31744u : _7916)))) | ((_4201 >> 16u) & 32768u)) & 65535u)))).xxxx;
+#endif
 #ifdef LARP_NO_RT
                         // v1.2 iter2: a miss record must not carry the fake-hit geometry/material
                         // signature (geometry index + bit14): downstream shaders re-read it as a
@@ -9101,7 +9106,11 @@ void comp_main()
 #else
                         rwbuf_5_224[min((1u + _7994), 134217727u)] = asfloat(((_4184 << 17u) | (130048u & (_4176 << 10u))) | (1023u & _4181)).xxxx;
 #endif
+#ifdef LARP_NO_RT
+                        rwbuf_5_224[min((2u + _7994), 134217727u)] = 0.0f.xxxx; // iter3: flags 0
+#else
                         rwbuf_5_224[min((2u + _7994), 134217727u)] = asfloat(((((uint(_7894) | (_7345 ? 2147483648u : 0u)) | (268433408u & (_4183 << 11u))) | ((0u != _4182) ? 536870912u : 0u)) | ((0u != _7152) ? 268435456u : 0u)) | (_7346 ? 1073741824u : 0u)).xxxx;
+#endif
                         return;
                     }
                 }

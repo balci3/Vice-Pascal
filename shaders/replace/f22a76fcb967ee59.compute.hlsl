@@ -4044,14 +4044,23 @@ void comp_main()
         uint _3634 = (_175 << 1u) + _175;
         uint slot_T5_160 = table_lists.Load<uint>(((_79 + 352u) >> 5u) << 2u);
         uint view_T5_160 = min(slot_T5_160, NULL_SLOT);
+#ifdef LARP_NO_RT
+        // v1.2 iter3: full invalid sentinel on miss (half -1 t, geometry/bary 0).
+        heap_RWBuffer_float4(view_T5_160)[_3634] = asfloat(48128u).xxxx;
+#else
         heap_RWBuffer_float4(view_T5_160)[_3634] = asfloat((((_3493 << 27u) | ((0u != _3506) ? 32768u : 0u)) | (uint((_3570 == 0.0f) ? 0.0f : _3571) << 16u)) | (32767u & ((_3492 & 4294901760u) | ((((_3518 > 2139095040u) ? (((_3518 >> 13u) & 1023u) | 32256u) : ((_3518 < 947912704u) ? (_3543 + (((_3542 >> _3544) & 1u) & (uint((_3542 & ((1u << _3544) - 1u)) != 0u) | (_3543 & 1u)))) : ((_3518 == 2139095040u) ? 31744u : ((_3526 >= 31744u) ? 31744u : _3526)))) | ((_3501 >> 16u) & 32768u)) & 65535u)))).xxxx;
+#endif
 #ifdef LARP_NO_RT
         // v1.2 iter2: kind-only dword1 on miss records (see 3592426e3e9142d8).
         heap_RWBuffer_float4(view_T5_160)[1u + _3634] = asfloat(1023u & _3496).xxxx;
 #else
         heap_RWBuffer_float4(view_T5_160)[1u + _3634] = asfloat(((130048u & (_3504 << 10u)) | (_3497 << 17u)) | (1023u & _3496)).xxxx;
 #endif
+#ifdef LARP_NO_RT
+        heap_RWBuffer_float4(view_T5_160)[2u + _3634] = 0.0f.xxxx; // iter3: flags 0
+#else
         heap_RWBuffer_float4(view_T5_160)[2u + _3634] = asfloat(((((((0u != _3505) ? 268435456u : 0u) | ((0u != _3502) ? 1073741824u : 0u)) | ((0u != _3507) ? 2147483648u : 0u)) | uint((_3510 == 0.0f) ? 0.0f : _3511)) | (268433408u & (_3500 << 11u))) | ((0u != _3499) ? 536870912u : 0u)).xxxx;
+#endif
         uint slot_T5_180 = table_lists.Load<uint>(((_79 + 384u) >> 5u) << 2u);
         uint view_T5_180 = min(slot_T5_180, NULL_SLOT);
         heap_RWBuffer_float4(view_T5_180)[_175] = asfloat(_3495).xxxx;

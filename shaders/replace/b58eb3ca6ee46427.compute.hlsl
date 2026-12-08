@@ -8192,7 +8192,12 @@ void comp_main()
                     uint slot_5_224 = asuint(asfloat(table_lists.Load<uint>(((_97 + 224u) >> 5u) << 2u)));
                     uint hslot_5_224 = min(slot_5_224, NULL_SLOT);
                     RWBuffer<float4> rwbuf_5_224 = heap_RWBuffer_float4(hslot_5_224);
+#ifdef LARP_NO_RT
+                    // v1.2 iter3: full invalid sentinel on miss (half -1 t, geometry/bary 0).
+                    rwbuf_5_224[min(_7036, 134217727u)] = asfloat(48128u).xxxx;
+#else
                     rwbuf_5_224[min(_7036, 134217727u)] = asfloat((((_4087 << 27u) | ((0u != _4089) ? 32768u : 0u)) | (uint(_7003) << 16u)) | (32767u & ((_6889 & 4294901760u) | ((((_6950 > 2139095040u) ? (((_6950 >> 13u) & 1023u) | 32256u) : ((_6950 < 947912704u) ? (_6975 + (((_6974 >> _6976) & 1u) & (uint((_6974 & ((1u << _6976) - 1u)) != 0u) | (_6975 & 1u)))) : ((_6950 == 2139095040u) ? 31744u : ((_6958 >= 31744u) ? 31744u : _6958)))) | ((_4113 >> 16u) & 32768u)) & 65535u)))).xxxx;
+#endif
 #ifdef LARP_NO_RT
                     // v1.2 iter2: kind-only dword1 on miss records (see 3592426e3e9142d8).
                     rwbuf_5_224[min((1u + _7036), 134217727u)] = asfloat(1023u & _4095).xxxx;
@@ -8204,7 +8209,11 @@ void comp_main()
                     uint hslot_5_480 = min(slot_5_480, NULL_SLOT);
                     RWTexture2D<float4> rwtex_5_480 = heap_RWTexture2D_float4(hslot_5_480);
                     rwtex_5_480[uint2(_7039 + _513, _7043 + _525)] = float4(_7062, 0.0f, 0.0f, 0.0f);
+#ifdef LARP_NO_RT
+                    rwbuf_5_224[min((2u + _7036), 134217727u)] = 0.0f.xxxx; // iter3: flags 0
+#else
                     rwbuf_5_224[min((2u + _7036), 134217727u)] = asfloat(((((((0u != _4114) ? 2147483648u : 0u) | ((0u != _4100) ? 1073741824u : 0u)) | uint(_6937)) | (268433408u & (_4097 << 11u))) | ((0u != _4096) ? 536870912u : 0u)) | ((0u != _6890) ? 268435456u : 0u)).xxxx;
+#endif
                     if (0u == _513)
                     {
                         rwtex_5_480[uint2(_7027, _7043 + (7u - _525))] = float4(_7062, 0.0f, 0.0f, 0.0f);
