@@ -799,7 +799,11 @@ pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
 }
 
 fn title_row(page: usize) -> Row {
-    let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
+    let mut title = vec![span(
+        1,
+        format!("VICE PASCAL · {}", larp_core::i18n::text("menu.title")),
+        Tone::Heading,
+    )];
     let page_names = [
         larp_core::i18n::text("menu.page.picture"),
         larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
