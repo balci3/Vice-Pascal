@@ -7582,6 +7582,9 @@ void comp_main()
 #ifndef LARP_NO_RT
                                                 // iter5: neighbor-voxel marks skipped under no-rt (boiling black clusters).
                                                 rwbuf_4_2912[min(((_5090 + (_5056 * _5071)) + ((_5056 * _5072) * _5047)), 134217727u)] = 2.8025969286496341418474591665798e-45f.xxxx;
+#else
+                                                heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>(((_100 + 320u) >> 5u) << 2u))), NULL_SLOT))[min((((_5090 + (_5056 * _5071)) + ((_5056 * _5072) * _5047)) * 6u) + 2u, 134217727u)] = asfloat(330u).xxxx;
+                                                heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>(((_100 + 320u) >> 5u) << 2u))), NULL_SLOT))[min((((_5090 + (_5056 * _5071)) + ((_5056 * _5072) * _5047)) * 6u) + 3u, 134217727u)] = asfloat(169u).xxxx;
 #endif
                                                 _8919 = _5090;
                                             }
@@ -7606,6 +7609,9 @@ void comp_main()
                                                 uint _5118 = _5105 + (((_5047 * _5078) * _5047) * _5056);
 #ifndef LARP_NO_RT
                                                 rwbuf_4_2912[min(((_5118 + (_5056 * _5071)) + ((_5056 * _5072) * _5047)), 134217727u)] = 2.8025969286496341418474591665798e-45f.xxxx;
+#else
+                                                heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>(((_100 + 320u) >> 5u) << 2u))), NULL_SLOT))[min((((_5118 + (_5056 * _5071)) + ((_5056 * _5072) * _5047)) * 6u) + 2u, 134217727u)] = asfloat(330u).xxxx;
+                                                heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>(((_100 + 320u) >> 5u) << 2u))), NULL_SLOT))[min((((_5118 + (_5056 * _5071)) + ((_5056 * _5072) * _5047)) * 6u) + 3u, 134217727u)] = asfloat(169u).xxxx;
 #endif
                                                 _8918 = _5118;
                                             }
@@ -7623,6 +7629,9 @@ void comp_main()
                                             {
 #ifndef LARP_NO_RT
                                                 rwbuf_4_2912[min((((_5073 + (((_5047 * _5078) * _5047) * _5056)) + (_5056 * _5132)) + ((_5056 * _5072) * _5047)), 134217727u)] = 2.8025969286496341418474591665798e-45f.xxxx;
+#else
+                                                heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>(((_100 + 320u) >> 5u) << 2u))), NULL_SLOT))[min(((((_5073 + (((_5047 * _5078) * _5047) * _5056)) + (_5056 * _5132)) + ((_5056 * _5072) * _5047)) * 6u) + 2u, 134217727u)] = asfloat(330u).xxxx;
+                                                heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>(((_100 + 320u) >> 5u) << 2u))), NULL_SLOT))[min(((((_5073 + (((_5047 * _5078) * _5047) * _5056)) + (_5056 * _5132)) + ((_5056 * _5072) * _5047)) * 6u) + 3u, 134217727u)] = asfloat(169u).xxxx;
 #endif
                                             }
                                         }
@@ -7632,6 +7641,9 @@ void comp_main()
                                             {
 #ifndef LARP_NO_RT
                                                 rwbuf_4_2912[min((((_5105 + (((_5047 * _5078) * _5047) * _5056)) + (_5056 * _5132)) + ((_5056 * _5072) * _5047)), 134217727u)] = 2.8025969286496341418474591665798e-45f.xxxx;
+#else
+                                                heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>(((_100 + 320u) >> 5u) << 2u))), NULL_SLOT))[min(((((_5105 + (((_5047 * _5078) * _5047) * _5056)) + (_5056 * _5132)) + ((_5056 * _5072) * _5047)) * 6u) + 2u, 134217727u)] = asfloat(330u).xxxx;
+                                                heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>(((_100 + 320u) >> 5u) << 2u))), NULL_SLOT))[min(((((_5105 + (((_5047 * _5078) * _5047) * _5056)) + (_5056 * _5132)) + ((_5056 * _5072) * _5047)) * 6u) + 3u, 134217727u)] = asfloat(169u).xxxx;
 #endif
                                             }
                                         }
@@ -7643,6 +7655,9 @@ void comp_main()
                                             {
 #ifndef LARP_NO_RT
                                                 rwbuf_4_2912[min((((_5073 + (((_5047 * _5078) * _5047) * _5056)) + (_5056 * _5071)) + ((_5056 * _5182) * _5047)), 134217727u)] = 2.8025969286496341418474591665798e-45f.xxxx;
+#else
+                                                heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>(((_100 + 320u) >> 5u) << 2u))), NULL_SLOT))[min(((((_5073 + (((_5047 * _5078) * _5047) * _5056)) + (_5056 * _5071)) + ((_5056 * _5182) * _5047)) * 6u) + 2u, 134217727u)] = asfloat(330u).xxxx;
+                                                heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>(((_100 + 320u) >> 5u) << 2u))), NULL_SLOT))[min(((((_5073 + (((_5047 * _5078) * _5047) * _5056)) + (_5056 * _5071)) + ((_5056 * _5182) * _5047)) * 6u) + 3u, 134217727u)] = asfloat(169u).xxxx;
 #endif
                                             }
                                         }
@@ -7659,6 +7674,9 @@ void comp_main()
                                                 uint _5221 = ((_5105 + (((_5047 * _5078) * _5047) * _5056)) + (_5056 * _5071)) + ((_5056 * _5182) * _5047);
 #ifndef LARP_NO_RT
                                                 rwbuf_4_2912[min(_5221, 134217727u)] = 2.8025969286496341418474591665798e-45f.xxxx;
+#else
+                                                heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>(((_100 + 320u) >> 5u) << 2u))), NULL_SLOT))[min((_5221 * 6u) + 2u, 134217727u)] = asfloat(330u).xxxx;
+                                                heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>(((_100 + 320u) >> 5u) << 2u))), NULL_SLOT))[min((_5221 * 6u) + 3u, 134217727u)] = asfloat(169u).xxxx;
 #endif
                                                 _8917 = _5221;
                                             }
@@ -7687,6 +7705,9 @@ void comp_main()
                                                 uint _5246 = ((_5073 + _5243) + (_5056 * _5132)) + ((_5056 * _5182) * _5047);
 #ifndef LARP_NO_RT
                                                 rwbuf_4_2912[min(_5246, 134217727u)] = 2.8025969286496341418474591665798e-45f.xxxx;
+#else
+                                                heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>(((_100 + 320u) >> 5u) << 2u))), NULL_SLOT))[min((_5246 * 6u) + 2u, 134217727u)] = asfloat(330u).xxxx;
+                                                heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>(((_100 + 320u) >> 5u) << 2u))), NULL_SLOT))[min((_5246 * 6u) + 3u, 134217727u)] = asfloat(169u).xxxx;
 #endif
                                                 _8915 = _5246;
                                                 _8916 = _5243;
@@ -7725,6 +7746,9 @@ void comp_main()
                                                 uint _5267 = (_5056 * _5182) * _5047;
 #ifndef LARP_NO_RT
                                                 rwbuf_4_2912[min((((_5105 + (((_5047 * _5078) * _5047) * _5056)) + (_5056 * _5132)) + _5267), 134217727u)] = 2.8025969286496341418474591665798e-45f.xxxx;
+#else
+                                                heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>(((_100 + 320u) >> 5u) << 2u))), NULL_SLOT))[min(((((_5105 + (((_5047 * _5078) * _5047) * _5056)) + (_5056 * _5132)) + _5267) * 6u) + 2u, 134217727u)] = asfloat(330u).xxxx;
+                                                heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>(((_100 + 320u) >> 5u) << 2u))), NULL_SLOT))[min(((((_5105 + (((_5047 * _5078) * _5047) * _5056)) + (_5056 * _5132)) + _5267) * 6u) + 3u, 134217727u)] = asfloat(169u).xxxx;
 #endif
                                                 _8885 = _5267;
                                                 _8891 = _5132;
