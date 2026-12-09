@@ -155,6 +155,34 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   knob needed (S9). Attribution A/B shipped in package:
   `series-s-yansi-test.cmd` (golgesiz baseline + `LARP_LEAVE_OUT` reflection
   family 41d94341,0fa0a1fc,08e50a38,6d7fe774,381ef164,8e5d070d,be59cd59).
+- **E20 — v1.8 bisect verdict: USER_ZERO on vertex/mesh stages detaches
+  transforms (2026-12-09).** Field bisect v1.7 vs v1.8, same save and mission
+  (coffee-shop cutscene + boat mission, 9 screenshots on v1.7): the floating
+  black head/hair blobs over water and the washed cutscene frame of the v1.8
+  run are **absent on v1.7** (boat/water frames clean) ⇒ v1.8's gate
+  (`stage != Cs`) regressed on our mesh-emulation path; v1.9 narrows USER_ZERO
+  to `stage == Ps`, the stage #433's stale reads were seen in. Residuals present
+  on v1.7 too (pre-existing classes, NOT v1.8's fault): dark speckle on skin
+  (forearms), gold sparkle speckle in curly hair, opaque flat spectacle lenses,
+  a misplaced whip antenna + a dark quad on the police-car hood (small transform
+  offsets — stale per-draw constants in vertex stages suspected; re-adding
+  USER_ZERO to Vs is a later strike once their upload side is proven), palm-crown
+  alpha hole, hard neon-green shallow band at distant shores. A grey "…verse"
+  toast in one shot is a Windows overlay, not the title.
+- **E21 — `buffer view: not on an element of its host copy, left null`
+  (offset=35696 element=12), once at 14:07:18Z of the v1.7 run.** A draw got a
+  null view; candidate for localised missing/corrupt detail. Watch recurrence;
+  promote to a strike if it correlates with a speckle site.
+- **E22 — streaming submission backlog grows in open-world boat play (v1.7
+  run).** `larp_gpu::shadow` memory lines: 14:08:16Z submissions started and not
+  finished 6, objects waiting 443 → 14:09:18Z unfinished 15, waiting **2031**.
+  Texture/geometry streaming cannot keep up with boat speed at 14-20 fps ⇒
+  LOD/alpha pops (palm hole), ped speckle (lowest mips), judder tails (p99
+  100-126 ms, longest 318 ms, draw counts 3.6-6.1k/frame). Feeds S1 pacing and
+  the preload-thread work; measured baseline before any knob change. Same run:
+  cutscenes 22-48 fps, boat 13-24 fps, `dropped without a host pipeline` = 0
+  (precompile holds), quad-mask WARN ×16 same hashes (benign), E4 view-heap
+  null-slot WARN at start (count=1245184) reconfirmed.
 
 ## 3. Strike order
 
@@ -412,6 +440,17 @@ card ms.
 
 ## 7. Change log
 
+- **v1.9 (`857134b`, 2026-12-09) — USER_ZERO narrowed to the pixel stage.**
+  Bisect verdict (E20): v1.8's all-graphics-stages gate detached character
+  heads/hair over water and washed a cutscene frame on our mesh-emul path;
+  v1.7 was clean of both. `user_zero_wanted` is now `host_nvidia() && stage ==
+  HwStage::Ps` — #433's stale reads live in pixel programs, which keep the
+  fix; vertex/mesh stages go back to plain rows until their upload side is
+  proven (later strike). 2 files, +12/−4. Translation changed for Vs/Ms only;
+  their blobs match the v1.6-era precompile and Ps blobs match v1.8's, so the
+  refresh precompile is mostly cache hits. No `shaders/replace` change ⇒ the
+  three DXC variants and `bin\shader-replace` needed no refresh (evidence:
+  BUILD_EXIT=0, package exe SHA-equal to target, EXE_MATCH=True).
 - **v1.8 (`24fed89`, 2026-12-09) — ported upstream #433/#2811 (NVIDIA stale
   user-data).** Internet trawl (maintainer's ask: "tek başımıza aramayalım")
   found the ecosystem had already root-caused our exact symptom class
