@@ -144,6 +144,17 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
 - **E18 — No shadow "off" in the title.** `QUALITY` choices are
   low/medium/high/ultra only (`larp-game/src/settings.rs:194`); "shadows
   completely off" must be a layer-side knob (S8).
+- **E19 — S5+S8 field results; reflections are the next suspect (2026-12-09).**
+  Golgesiz run: open-world 13-16 → **23-26 fps** (shadow bypass paid), cutscenes
+  clean and lit (v1.6 confirmed on faces). Remaining: white-then-black temporal
+  speckle on skin/fur/walls/interiors, texture flicker, water+indoor reflection
+  cost; trees/hair resolution complaints. Maintainer hypothesis: reflections
+  (water/indoor/character) are the flicker+cost source. Title cannot switch them
+  off: `reflection_quality`/`mirror_quality` = QUALITY (low floor), `ssro_sample_count`
+  floor 1, `water_reflection_ssr` already off (`settings.rs:531-596`) ⇒ layer-side
+  knob needed (S9). Attribution A/B shipped in package:
+  `series-s-yansi-test.cmd` (golgesiz baseline + `LARP_LEAVE_OUT` reflection
+  family 41d94341,0fa0a1fc,08e50a38,6d7fe774,381ef164,8e5d070d,be59cd59).
 
 ## 3. Strike order
 
