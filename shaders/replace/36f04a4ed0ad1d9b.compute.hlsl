@@ -2898,16 +2898,16 @@ void comp_main()
                         // probe ray misses and the miss record would evaluate garbage material
                         // radiance (random texels / white 1.0 fallback). Bounded uniform
                         // ambient instead; count keeps the evaluation path's value. 0.35f knob (iter4).
-                        _2791 = 1043542835u; // 0.5f R
-                        _2792 = 1043542835u; // 0.5f G
-                        _2794 = 1043542835u; // 0.5f B
+                        _2791 = 1051931443u; // 0.35f R
+                        _2792 = 1051931443u; // 0.35f G
+                        _2794 = 1051931443u; // 0.35f B
 #endif
                         #ifdef LARP_NO_RT
                         // NaN/Inf guard (v1.4): fold NaN to the clean-miss ambient, clamp
                         // blowout to 1.0, so the GI cache record never packs garbage bits.
-                        _2791 = (isnan(asfloat(_2791)) || asfloat(_2791) > 1.0f) ? 1043542835u : _2791;
-                        _2792 = (isnan(asfloat(_2792)) || asfloat(_2792) > 1.0f) ? 1043542835u : _2792;
-                        _2794 = (isnan(asfloat(_2794)) || asfloat(_2794) > 1.0f) ? 1043542835u : _2794;
+                        _2791 = (isnan(asfloat(_2791)) || asfloat(_2791) > 1.0f) ? 1051931443u : _2791;
+                        _2792 = (isnan(asfloat(_2792)) || asfloat(_2792) > 1.0f) ? 1051931443u : _2792;
+                        _2794 = (isnan(asfloat(_2794)) || asfloat(_2794) > 1.0f) ? 1051931443u : _2794;
 #endif
                          float _2838 = max(0.0322580635547637939453125f, asfloat(_2791));
                         float _2846 = max(0.0322580635547637939453125f, asfloat(_2792));

@@ -7380,16 +7380,16 @@ void comp_main()
                     // ray misses and the miss record would evaluate garbage material radiance
                     // (random texels / white 1.0 fallback). Bounded uniform ambient instead;
                     // the sample count keeps the evaluation path's value. 0.35f = knob (iter4).
-                    _5533 = 1043542835u; // 0.5f R
-                    _5534 = 1043542835u; // 0.5f G
-                    _5536 = 1043542835u; // 0.5f B
+                    _5533 = 1051931443u; // 0.35f R
+                    _5534 = 1051931443u; // 0.35f G
+                    _5536 = 1051931443u; // 0.35f B
 #endif
                     #ifdef LARP_NO_RT
                     // NaN/Inf guard (v1.4): fold NaN to the clean-miss ambient, clamp
                     // blowout to 1.0, so the GI cache record never packs garbage bits.
-                    _5533 = (isnan(asfloat(_5533)) || asfloat(_5533) > 1.0f) ? 1043542835u : _5533;
-                    _5534 = (isnan(asfloat(_5534)) || asfloat(_5534) > 1.0f) ? 1043542835u : _5534;
-                    _5536 = (isnan(asfloat(_5536)) || asfloat(_5536) > 1.0f) ? 1043542835u : _5536;
+                    _5533 = (isnan(asfloat(_5533)) || asfloat(_5533) > 1.0f) ? 1051931443u : _5533;
+                    _5534 = (isnan(asfloat(_5534)) || asfloat(_5534) > 1.0f) ? 1051931443u : _5534;
+                    _5536 = (isnan(asfloat(_5536)) || asfloat(_5536) > 1.0f) ? 1051931443u : _5536;
 #endif
                      float _5548 = max(0.0322580635547637939453125f, asfloat(_5533));
                     float _5556 = max(0.0322580635547637939453125f, asfloat(_5534));

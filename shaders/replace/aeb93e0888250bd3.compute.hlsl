@@ -3773,16 +3773,16 @@ void comp_main()
                     uint _4227 = asuint(asfloat(heap_ByteAddressBuffer(_4209).Load<uint>((min(((_4219 < _4218) ? 1416u : _4219), 2147483584u) >> 2u) * 4 + 0)));
 #ifdef LARP_NO_RT
                     // iter7: clean-miss ambient (see 3592426e3e9142d8); non-WithFar gather trio.
-                    _4198 = 1043542835u; // 0.35f
-                    _4199 = 1043542835u;
-                    _4201 = 1043542835u;
+                    _4198 = 1051931443u; // 0.35f
+                    _4199 = 1051931443u;
+                    _4201 = 1051931443u;
 #endif
                     #ifdef LARP_NO_RT
                     // NaN/Inf guard (v1.4): fold NaN to the clean-miss ambient, clamp
                     // blowout to 1.0, so the GI cache record never packs garbage bits.
-                    _4199 = (isnan(asfloat(_4199)) || asfloat(_4199) > 1.0f) ? 1043542835u : _4199;
-                    _4201 = (isnan(asfloat(_4201)) || asfloat(_4201) > 1.0f) ? 1043542835u : _4201;
-                    _4198 = (isnan(asfloat(_4198)) || asfloat(_4198) > 1.0f) ? 1043542835u : _4198;
+                    _4199 = (isnan(asfloat(_4199)) || asfloat(_4199) > 1.0f) ? 1051931443u : _4199;
+                    _4201 = (isnan(asfloat(_4201)) || asfloat(_4201) > 1.0f) ? 1051931443u : _4201;
+                    _4198 = (isnan(asfloat(_4198)) || asfloat(_4198) > 1.0f) ? 1051931443u : _4198;
 #endif
                      float _4237 = (((1023680776u | _4199) & 2147483647u) == 0u) ? asfloat(1023680776u & _4199) : max(0.0322580635547637939453125f, asfloat(_4199));
                     float _4245 = (((1023680776u | _4201) & 2147483647u) == 0u) ? asfloat(1023680776u & _4201) : max(0.0322580635547637939453125f, asfloat(_4201));

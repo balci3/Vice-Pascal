@@ -3078,16 +3078,16 @@ void comp_main()
                     }
 #ifdef LARP_NO_RT
                     // iter7: clean-miss ambient (see 3592426e3e9142d8); non-WithFar gather trio.
-                    _3438 = 1043542835u; // 0.35f
-                    _3439 = 1043542835u;
-                    _3441 = 1043542835u;
+                    _3438 = 1051931443u; // 0.35f
+                    _3439 = 1051931443u;
+                    _3441 = 1051931443u;
 #endif
                     #ifdef LARP_NO_RT
                     // NaN/Inf guard (v1.4): fold NaN to the clean-miss ambient, clamp
                     // blowout to 1.0, so the GI cache record never packs garbage bits.
-                    _3438 = (isnan(asfloat(_3438)) || asfloat(_3438) > 1.0f) ? 1043542835u : _3438;
-                    _3439 = (isnan(asfloat(_3439)) || asfloat(_3439) > 1.0f) ? 1043542835u : _3439;
-                    _3441 = (isnan(asfloat(_3441)) || asfloat(_3441) > 1.0f) ? 1043542835u : _3441;
+                    _3438 = (isnan(asfloat(_3438)) || asfloat(_3438) > 1.0f) ? 1051931443u : _3438;
+                    _3439 = (isnan(asfloat(_3439)) || asfloat(_3439) > 1.0f) ? 1051931443u : _3439;
+                    _3441 = (isnan(asfloat(_3441)) || asfloat(_3441) > 1.0f) ? 1051931443u : _3441;
 #endif
                      float _3453 = (((1023680776u | _3438) & 2147483647u) == 0u) ? asfloat(1023680776u & _3438) : max(0.0322580635547637939453125f, asfloat(_3438));
                     float _3461 = (((1023680776u | _3439) & 2147483647u) == 0u) ? asfloat(1023680776u & _3439) : max(0.0322580635547637939453125f, asfloat(_3439));
