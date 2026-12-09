@@ -481,7 +481,11 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   Series-S lod cluster A/B (settings.ini `tex_lod_scale_*=0.25`); if
   shading still flat → S12-2 nomesh port; watch for `dynamic descriptor
   slots: no free run` (quartered singles exhausted) and staged-fallback
-  counts.
+  counts. **Standing order (Ozan, 03:20 TR): old cache scopes are NEVER
+  deleted — they are the rollback pair of the v17-v21 exes, doubly so after
+  the v2.2 scope turnover. Morning checklist lives beside the launchers:
+  `CNF-Larp\SABAH-PROTOKOLU.md` (precompile first, series-s run, verdict
+  tree, rollback path).**
 
 ## 3. Strike order
 
