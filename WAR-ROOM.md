@@ -380,7 +380,10 @@ card ms.
 
 ## 8. Side quests
 
-- **i18n translation pipeline (research, 2026-12-09):** `docs/i18n-translation-pipeline.md`
+- **i18n translation pipeline — ON HOLD by maintainer (2026-12-09).** Research
+  landed in `docs/i18n-translation-pipeline.md` (commit `571d5dc`); decisions
+  (Turkish casing, font bundling, review home) deferred until the NO:RT
+  stability campaign settles. Do not start work here without a green light.
   (flash-agent research, no code touched). Headlines: locales are flat
   `locales/<tag>.json` (405 keys × 9 langs, ICU `{0}` placeholders); English
   lives twice (`en.json` + hard-coded defaults in `settings.rs`) → parity gate
