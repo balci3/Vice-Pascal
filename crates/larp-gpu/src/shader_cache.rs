@@ -77,6 +77,9 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::host_uses_wave32()),
             u8::from(larp_shader::emit::host_supports_barycentrics()),
             u8::from(larp_shader::emit::host_emulates_mesh()),
+            // And whether the host is NVIDIA's, whose graphics stages read user
+            // data at rows the driver cannot know (`emit::USER_ZERO`, #433).
+            u8::from(larp_shader::emit::host_nvidia()),
         ]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
