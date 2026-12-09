@@ -339,6 +339,29 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   never-initialized memory; multi-export vertex writes collapse onto slot
   `flat` (`lower.rs:14301`); non-overlapping per-primitive PS inputs
   zero-filled (`mesh_vs.rs:97-108,165-176`).
+- **E27 — v2.0 first field night: menu clean, world-entry crash repro captured
+  (2026-12-09).** Precompile with v2.0: 103,163 pipelines in 253 s (407/s) —
+  18,612 compiled / 84,535 cached (v1.9-era blobs valid for v2.0, translation
+  unchanged ⇒ no scope churn). Menu on v2.0+S1: **60 fps, p99 17.2-17.7 ms,
+  longest 79.3 ms**, VRAM 1.6/8.8/10.1 GB; S1 boot lines confirmed in the field
+  (`workers=2 while_held=12`, `wait_ms=8 from="default"`). World entry at
+  22:31:02 TR: mesh-emul ring alloc (160 MB) → 22:31:07.5 WARN
+  `indirect execution: dropped` stride=12 and stride=20 (`list.rs`) →
+  22:31:07.7 **ERROR `a host command list did not close (0x80004005)`** = the
+  E5/S4 class, sequence now reproducible (~2 min from launch, first world
+  entry); matches E24's ecosystem cross-checks (GabeGTA6 hang with mesh-as-
+  compute indirects in flight; larp-amd #630 close-failure at world entry).
+  crashes.log stack sits in title-dll frames (+0x11fb80…+0x2215eca). Not a v2.0
+  regression proof: v1.9 was never world-tested; the Dec-6 crashes.log entry
+  (0x80070057) predates v1.6 ⇒ intermittent pre-existing class. **S4 repro
+  protocol ready:** `series-s-deney-dred.cmd` (`LARP_D3D12_DRED=1` +
+  `LARP_STACKS_AT_KILL=1`, both added to the launch.ps1 whitelist) — DRED names
+  the invalid command next crash; if it reproduces, A/B `larp-v19.exe` vs v20
+  isolates any S1 contribution (one variable per run). Log quirk noted:
+  `play.log.err` was absent after the crash (run B's existed at 22:20) — err
+  telemetry can be lost on hard exits; copy `play.log` immediately after any
+  crash and treat crashes.log as the survivor. Quad-mask WARNs during
+  precompile = the known-benign class over the full variant sweep.
 
 ## 3. Strike order
 
