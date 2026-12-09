@@ -2044,6 +2044,36 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
+        // The layer's warnings overflow the message queue (the title's
+        // deprecated `CheckFeatureSupport` calls alone make thousands of
+        // them) and the error that names the invalid command is dropped
+        // before `log_messages` reads it. With `LARP_D3D12_DEBUG_ERRORS`
+        // only errors and corruptions are stored, and the queue's limit is
+        // raised, so the first error survives until it is read.
+        if let Some(queue) = &messages
+            && std::env::var_os("LARP_D3D12_DEBUG_ERRORS").is_some()
+        {
+            const DENY: [D3D12_MESSAGE_SEVERITY; 3] = [
+                D3D12_MESSAGE_SEVERITY_WARNING,
+                D3D12_MESSAGE_SEVERITY_INFO,
+                D3D12_MESSAGE_SEVERITY_MESSAGE,
+            ];
+            // SAFETY: a filter of zeroed fields is "store everything"; only
+            // the severity denials are set, and they point at `DENY`, which
+            // outlives the call.
+            unsafe {
+                let mut filter: D3D12_INFO_QUEUE_FILTER = std::mem::zeroed();
+                filter.DenyList.NumSeverities = DENY.len() as u32;
+                filter.DenyList.pSeverityList = DENY.as_ptr() as *mut D3D12_MESSAGE_SEVERITY;
+                if let Err(e) = queue.AddStorageFilterEntries(&filter) {
+                    tracing::warn!(error = %e, "D3D12 debug layer: the errors-only filter was not added");
+                }
+                if let Err(e) = queue.SetMessageCountLimit(64 * 1024) {
+                    tracing::warn!(error = %e, "D3D12 debug layer: the message limit was not raised");
+                }
+            }
+            tracing::info!("D3D12 debug layer: only errors and corruptions stored (LARP_D3D12_DEBUG_ERRORS)");
+        }
         // With Streamline's frame generation the direct queue is made through
         // its device proxy (the native queue behind it is ours to submit on).
         let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
