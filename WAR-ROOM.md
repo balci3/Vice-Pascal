@@ -411,6 +411,22 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   swallow their HRESULTs, so any invalid record surfaces only at Close.
   Next: run `series-s-deney-debug.cmd` (v201) → the queue now keeps only
   errors → the first `D3D12 debug layer:` ERROR names the invalid command.
+- **E30 — THE WORLD OPENED (2026-12-10, 01:45 TR); S4 fix verified in the
+  field; new symptom class logged as S12.** v2.1 (`ca7c83f`): first world
+  entry in campaign history, no close failure; fps ramp 0.5 → 25 → 49,
+  1.3-4.5k draws/frame, `dropped per frame: 0 without a host pipeline`,
+  GPU 95-100 %, URAM 6.0-6.3/8.8/10.1 GB; intro cutscene reached (Lucia
+  dialogue). Log archived `play-2026-12-10-world-open.log`. Visuals (4
+  screenshots): geometry positions correct (trees, hair cards, head), but
+  surfaces are smooth untextured gradients, alpha-tested foliage/hair draw
+  as solid silhouettes, some draws absent (Lucia's body) — the signature of
+  position inputs fine with UV+normal inputs reading constant. Counters:
+  `buffer view … left null` ×1 (E21 family, not systemic), no vertex/input
+  warnings, streamed textures resident 2.4-2.5 GB yet `placed textures kept
+  12` constant (semantics to verify). S1 pacing holds in the world (38-49
+  fps at 720p). Hypotheses and strike plan under **S12**; night-shift
+  audits: code paths (input_buffers / mesh_vs attribute layout / sampler
+  binding / texheap placed-count) + upstream Pascal visual-state recon.
 
 ## 3. Strike order
 
@@ -547,6 +563,17 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   4. **S11-4 — boat physics cap:** below ~30 fps the title's boats go wild
      (Old Wolf caps physics at 33). Repro check on the boat route; if seen,
      a settings/layer cap is a tiny quality-of-life win for Ozan's commute.
+
+- **S12 — World renders untextured/flat (E30, opened 2026-12-10).** Positions
+  right, UV+normal inputs read constant: surfaces are smooth gradients,
+  alpha-tested foliage/hair draw as solid silhouettes, some draws absent
+  (Lucia's body). Leads, one strike each when proven: (a) vertex input slots
+  beyond position not bound or read zero (`draw.rs` `input_buffers`,
+  `byteviews` null-view family E21); (b) mesh-emul pass-through VS carries
+  position only (ring stride vs attribute layout, `mesh_vs.rs`); (c) shader
+  translation/replacement gap for world material shaders on SM 6.1;
+  (d) sampler heap not bound. Counters to watch: `placed textures kept`
+  (12, constant — semantics to verify), streamed textures resident 2.4 GB.
 
 ## 4. Measurement protocol (every strike)
 
