@@ -449,6 +449,39 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   cluster for the blurry half of the symptom; `frame_generation=2x`
   (fsr) on Pascal is a smear suspect. The code-audit agent was cut by the
   rig's shutdown; re-run or fold into the port strike in the morning.
+- **E31 — S12 root cause found and struck the same night (2026-12-10,
+  ~03:00 TR): view-heap truncation at 606,782; v2.2 `21324a6`.** The code
+  audit (agent) verdicts: (a) vertex-input/byteviews UNLIKELY (mesh-emul
+  draws bind no IA; the one null-view warn is the documented fed-heap
+  case); (b) mesh-emul stride RULED OUT (writer/reader share one layout;
+  correct positions prove alignment) but no semantic-name matching exists
+  in our tree (the nomesh `find_mesh_output` fix is absent); (c)
+  descriptor/sampler **LIKELY primary**: samplers fine, but the world-open
+  log carries `host view heap: title slots past 606782 read a null slot
+  count=1245184 end=606782` — the title's 1.245M-slot heap against a 1M
+  shader-visible cap (NVIDIA refused the 2M probe), minus our SINGLES
+  128k + STAGED 256k; every title slot past 606,782 reads the null slot,
+  which zeroes the world's texture views while menus (low slots) stay
+  fine — one mechanism for flat gradients, solid silhouette foliage and
+  absent draws; (d) texheap `placed textures kept 12` RULED OUT (counts
+  only placed views without objects; streamed textures live in texevents,
+  12 is normal). Secondary mechanism kept open: `barycentrics=false` makes
+  `Eval::Weights` non-p0 channels constant 0 and `SV_Barycentrics` 1/3
+  (pull-model attributes per-primitive constant) — the nomesh port
+  (S12-2) addresses it if v2.2 alone leaves shading flat. **Strike S12-1
+  (v2.2 `21324a6`):** capped hosts quarter the regions (SINGLES_CAPPED
+  32k, STAGED_CAPPED 64k, chosen once in `probe_view_limit`), title_end
+  606,782 → ~901,694; fallbacks: staged views at single slots, exhausted
+  single runs drop with a once-warn; descriptor/host.rs +40/-8; check +
+  diag-check EXIT=0, tests 61/61, build EXIT=0, package SHA `A7137F6E…`
+  (EXE_MATCH), kept as `larp-v22.exe`. **Morning protocol:** the view
+  title limit is baked into translated shaders ⇒ blob scope turns over ⇒
+  `precompile.cmd` FIRST (~20-25 min full sweep expected), then
+  `series-s.cmd` world run: textures present? if present but blurry → the
+  Series-S lod cluster A/B (settings.ini `tex_lod_scale_*=0.25`); if
+  shading still flat → S12-2 nomesh port; watch for `dynamic descriptor
+  slots: no free run` (quartered singles exhausted) and staged-fallback
+  counts.
 
 ## 3. Strike order
 
