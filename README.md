@@ -10,6 +10,8 @@ developer or publisher.
 
 > **Community & Backup Channel (Fluxer):** Join **[https://fluxer.gg/AIsq2bg7](https://fluxer.gg/AIsq2bg7)** for release announcements, AMD/Linux testing, troubleshooting, and backup updates.
 >
+> **Vice Pascal Discord (Pascal/GTX path):** Join **[https://discord.gg/hVjc3fyC77](https://discord.gg/hVjc3fyC77)** — v1.3+ release drops, GTX 1080 Ti benchmarks, preset sharing (`series-s` / `series-s-open`), and no-rt artifact surgery logs.
+>
 > **Codeberg Mirror (backup if GitHub is unavailable):** **[https://codeberg.org/gamingwithhomie/larp](https://codeberg.org/gamingwithhomie/larp)** — same code, branches, tags, and release ZIPs (`larp-v1.0.11-windows-nvidia.zip`, `larp-v1.0.11-linux-proton.zip`, `larp-v1.0.11-windows-amd.zip`).
 
 ---
