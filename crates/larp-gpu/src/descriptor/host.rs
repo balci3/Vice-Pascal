@@ -299,6 +299,13 @@ pub(crate) fn probe_view_limit() {
         } else {
             PORTABLE_VIEWS
         };
+        // The lists' regions are chosen with the heap: on a capped host
+        // they are quartered, for the title's slots (S12).
+        let _ = REGIONS.set(if views == PORTABLE_VIEWS {
+            (SINGLES_CAPPED, STAGED_CAPPED)
+        } else {
+            (SINGLES, STAGED)
+        });
         tracing::info!(
             views,
             missing_wide_variants,
@@ -309,8 +316,10 @@ pub(crate) fn probe_view_limit() {
         let end = title_end(views);
         tracing::debug!(
             title_slots = end,
-            "descriptor tables as lists of view slots: the title's slots end at {end}, a null slot; {SINGLES} single \
-             slots and {STAGED} staged views follow"
+            "descriptor tables as lists of view slots: the title's slots end at {end}, a null slot; {} single \
+             slots and {} staged views follow",
+            singles(),
+            staged()
         );
         larp_shader::emit::set_view_title_limit(end);
     });
@@ -327,13 +336,36 @@ const SINGLES: u32 = 1 << 17;
 /// (`super::stage`), past the single slots.
 const STAGED: u32 = 1 << 18;
 
+/// On a host whose shader-visible view heaps stop at [`PORTABLE_VIEWS`],
+/// every slot the lists' regions take is a title slot left reading the
+/// null slot (the title's own heap holds over a million views in the
+/// world, S12): the regions are quartered there, which leaves the title
+/// some three hundred thousand slots more. A staged view without its
+/// region is made at a single slot; a list that finds no free run of
+/// single slots drops what asked for it, said once.
+const SINGLES_CAPPED: u32 = 1 << 15;
+const STAGED_CAPPED: u32 = 1 << 16;
+
+/// The regions of this run's view heaps, chosen once by
+/// [`probe_view_limit`]: the quartered ones where the host caps, else
+/// [`SINGLES`] and [`STAGED`].
+static REGIONS: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+fn singles() -> u32 {
+    REGIONS.get().map_or(SINGLES, |r| r.0)
+}
+
+fn staged() -> u32 {
+    REGIONS.get().map_or(STAGED, |r| r.1)
+}
+
 /// Where the title's slots end in a host view heap of
 /// `size` slots whose last one is null. The slot there is null too, what
 /// an index a shader computes into the heap past the title's reads
 /// (`larp_shader::emit::set_view_title_limit`); the single slots and
 /// the staged views follow it.
 pub(super) fn title_end(size: u32) -> u32 {
-    size.saturating_sub(2 + SINGLES + STAGED)
+    size.saturating_sub(2 + singles() + staged())
 }
 
 /// Diagnostics: the highest title slot a device call wrote (plus one; 0:
@@ -377,7 +409,7 @@ impl HostHeap {
         };
         // A view heap: a null slot, the single slots and the staged views
         // past the title's.
-        let extra = if sampler { 0 } else { 1 + SINGLES + STAGED };
+        let extra = if sampler { 0 } else { 1 + singles() + staged() };
         // A view heap ends at the null slot shaders clamp view indices to
         // (`probe_view_limit`), whatever the title's own count: the title's
         // slots, then the lists' ones, then null up to and with that slot.
@@ -498,9 +530,9 @@ impl HostHeap {
             (0, count)
         } else {
             let end = if null == 0 { count } else { title_end(size) };
-            (SINGLES, end + 1)
+            (singles(), end + 1)
         };
-        let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
+        let slots_end = if sampler { count } else { dynamic_base + singles() + staged() };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
         let h = HostHeap {
@@ -556,9 +588,9 @@ impl HostHeap {
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.2.clone());
-            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
+            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + singles(), staged(), shifts);
             #[cfg(feature = "diagnostics")]
-            crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
+            crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + singles(), slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
         }
