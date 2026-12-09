@@ -2014,10 +2014,18 @@ pub fn host_nvidia() -> bool {
 }
 
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
-/// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
-/// GPUs read their rows as before.
+/// pixel stage (`super::shader::USER_ZERO`), the stage the stale reads of upstream #433 were
+/// seen in; compute programs, the other stages and other GPUs read their rows as before.
+///
+/// The v1.8 form (`stage != HwStage::Cs`, upstream's own gate) was bisected in the field, v1.7
+/// against v1.8 on the same save: with the vertex and mesh stages adding the zero as well,
+/// character heads and hair drew detached, floating over the water, and a cutscene frame came
+/// out washed — a read at a row the draw never filled, on this fork's mesh-emulation path,
+/// whose vertex-stage user data does not travel the way upstream's does. Those stages keep
+/// their plain rows until their upload side is proven; the pixel stage, where the flicker and
+/// speckle of #433 live, keeps the fix.
 fn user_zero_wanted(stage: HwStage) -> bool {
-    host_nvidia() && stage != HwStage::Cs
+    host_nvidia() && stage == HwStage::Ps
 }
 
 /// Whether the host GPU supports `SV_Barycentrics` and `attributeAtVertex`
