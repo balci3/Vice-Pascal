@@ -179,6 +179,22 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   4. Drain-side sync detile: move the `Maker::Drain` fallback off the submitting
      thread (or raise `BOUND` with a frame-time guard).
   5. One diag run with `LARP_KEPT_CHECK=1` to clear the kept-store premise.
+- **S5 — Playable profile (config-only, applied to the package 2026-12-09).**
+  `settings.ini`: upscaler **balanced**; directional & local shadows **low**;
+  GI **low**; lighting **medium**; particles **medium**; subsurface **medium**;
+  tessellation **low**; volumetrics **low**; water **medium**. Backup:
+  `settings.ini.pre-s5.bak`. Rationale: under NO:RT the GI quality knob scales
+  probe/dispatch work with zero visual return; ultra shadows/water/volumetrics
+  are pixel+dispatch multipliers on a GPU-bound Pascal open world (12–18 fps at
+  GPU 100 %, 3.9–6.3k draws). Acceptance: 20–25 fps open world, direction
+  dependence tamed; artifacts must be unchanged (they get S6).
+- **S6 — Artifact verdicts via diagnostics build.** `--profile diag --features
+  diagnostics` run on boat/police/cutscene: `DEVICE_WRITES` (E4 verdict: highest
+  title descriptor slot written vs 606,782), nullviews counters, rt UNBUILT
+  dispatch counts. Names the white-speckle/streak and foliage-speckle culprit.
+- **S7 — Cutscene black characters.** A/B the gather families with
+  `LARP_LEAVE_OUT` deney launchers on the police-station cutscene; find which
+  family feeds ped probes there (v1.2 iter7 left it open).
 - **S4 — Crash chase.** Symbolize E5 RVAs from `target/release/larp.pdb`;
   reproduce; fix or guard.
 
