@@ -10344,6 +10344,24 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            // The list's last noted commands (a diagnostics build, or
+            // `LARP_D3D12_DRED` on): the recording calls swallow their own
+            // errors and the runtime says no more than that one of them was
+            // invalid, so the notes are what names the neighbourhood of the
+            // command it refused.
+            let last = {
+                let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+                let from = notes.len().saturating_sub(60);
+                notes
+                    .iter()
+                    .enumerate()
+                    .skip(from)
+                    .map(|(i, (note, _))| format!("command {} of {}: {}", i + 1, notes.len(), note.chars().take(600).collect::<String>()))
+                    .collect::<Vec<_>>()
+            };
+            for line in &last {
+                tracing::error!("a host command list did not close, {line}");
+            }
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
