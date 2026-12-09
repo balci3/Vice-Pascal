@@ -271,6 +271,32 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
     + black head/neck too — our neon-green shallow band is a known Pascal
     artifact class; theirs improved via barycentric emulation which we already
     have ⇒ ours likely has a different root (stays S9/S6 candidate).
+- **E25 — S10-1 port design READY (agent C, 2026-12-09).** Upstream v1.1.8
+  **#464** (commit `0423f16`, PR larpcity#464) did not make the 5-s settle
+  async — it **deleted** the blocking `settle(WHY_SYNC)` drain before `sweep()`;
+  correctness rests on guards **verified present in our tree**: fence-stamped
+  `retire`/`bury` (host.rs:1094-1217, FINISHED at :8584/:9870), `let_go_idle`
+  refcounts + `IDLE_FRAMES=4` (shadow.rs:1501-1523, stage.rs:140/:2131), drops
+  via `larp-reaper` (host.rs:1112-1158). Our only **periodic** settle among 9
+  call sites is the sweep branch **host.rs:9357-9369** (`SWEEP_SETTLE_MS=5000`
+  gate :4691); at 13-24 fps it lands at percentile ~98.6-99.3 ⇒ matches the E22
+  p99 100-126 ms band and the 318 ms spike. Sites 1,2,4-9 are conditional and
+  load-bearing (readback sync, stale-merge, card-results ring, value/fence
+  semantics, resize, list budget) — untouched. **#497** (commit `1f9b310`):
+  our `descriptor.rs:1130-1155` `read_record` is the same unbounded seqlock
+  spin; upstream bounds it (32 spins then 1 ms sleep; measured >3 s frames in
+  5-s windows 6→0, longest 6103→1288 ms). Plan: commit 1 = #464 port +
+  `LARP_SWEEP_SETTLE=1` restore knob + `shadow.rs:1536` → `retire_release`;
+  commit 2 = #497 spin bound + upstream regression test `1eca592`; commit 3
+  (optional) `draw.rs:3239-3248` stack heap array. rt.rs UAV-barrier part
+  skipped (NO:RT, zero benefit). Risks logged: R1 use-after-free (canary =
+  new `0x887A0006`/AV in crashes.log), R2 host-RAM retention (watch private
+  bytes), R3 reaper drop storms past 64 MiB budget, R4 lost accidental
+  backstop under the E22 backlog (watch shadow unfinished/waiting + pair with
+  S1), R5 +1 ms wake latency on contended reads. Test per §4: judder-line
+  **periodicity check** (baseline outlier windows recur at ~5 s cadence;
+  post-port they must not), diag sweep-settle line → 0.00/frame, streaming
+  health lines not worse, crashes.log zero new signatures.
   - Other Pascal forks seen, not yet mined: `Lanza17/VIctory-GTX1060-ES`,
     `MixaNesto/victory-mesh-emulation` (compute + ring + indirect),
     `kalinizer/victory-polaris` (32-lane `0x80070057` fix `bd5cd0f`,
@@ -365,7 +391,8 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   scope-locked commit + §4 protocol; translation-level changes re-run
   `precompile.cmd`. Ordered by expected value for the 20-25 fps flat-line goal:
   1. **#464 settle() 5-s hitch removal** (v1.1.8; with #497) — periodic
-     stutter; pair with S1.
+     stutter; pair with S1. **Design ready (E25)**: 3 scope-locked commits,
+     implementation queued behind the S1 field verdict (one variable per run).
   2. **v1.1.9 perf bundle** — #926 once-per-submission buffer uploads (doubles
      as the Vs upload-path proof material), #899 AVX2 shadow diffing, #820
      lock-free RangeSet, #811/#827/#868/#866 DirectStorage scratch reuse.
