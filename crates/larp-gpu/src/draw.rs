@@ -5341,40 +5341,62 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
-            && !p.compute
-            && p.mesh
-            && p.mesh_emul.is_some()
-        {
-            let p = self.quad_pipeline(p);
-            if p.mesh_emul.is_some() {
+        // A pipeline being made drops the dispatch (as a draw being made
+        // does): going on without it, `prepare_for` below finds it made in
+        // the meantime and a real mesh dispatch is recorded, which the
+        // driver of a host without mesh shaders refuses the list for at
+        // close (S4: the crash at the world's door, where pipeline making
+        // is a storm and the fall-through was a race).
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            self.queried(list, false);
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            dropped(self.pipeline);
+            return;
+        };
+        if !p.compute && p.mesh && p.mesh_emul.is_some() {
+            let variant = self.quad_pipeline(p);
+            // The quad mask variant runs the emulation as the base does;
+            // one that has not got it (should a variant ever lose it) runs
+            // the base's: its draws lose the mask, not the geometry.
+            let p = if variant.mesh_emul.is_some() { variant } else { p };
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("mesh-emul {x}"), false));
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("mesh-emul"));
+            #[cfg(feature = "diagnostics")]
+            self.draw_bytes(list, None);
+            #[cfg(feature = "diagnostics")]
+            let cells = self.cells_before(list);
+            #[cfg(feature = "diagnostics")]
+            let recorded = self.record_before(list, false, || format!("mesh-emul {x}"));
+            let ran = self.run_mesh_emul(list, p, MeshEmulRun::Direct(x));
+            #[cfg(feature = "diagnostics")]
+            crate::passrec::after(list, recorded);
+            #[cfg(feature = "diagnostics")]
+            self.cells_after(list, cells);
+            #[cfg(feature = "diagnostics")]
+            self.note_views(list, false, None);
+            if ran {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
-                list.note_op(|| self.op_text(format!("mesh-emul {x}"), false));
-                #[cfg(not(feature = "diagnostics"))]
-                list.note_program(|| self.program_text("mesh-emul"));
-                #[cfg(feature = "diagnostics")]
-                self.draw_bytes(list, None);
-                #[cfg(feature = "diagnostics")]
-                let cells = self.cells_before(list);
-                #[cfg(feature = "diagnostics")]
-                let recorded = self.record_before(list, false, || format!("mesh-emul {x}"));
-                let ran = self.run_mesh_emul(list, p, MeshEmulRun::Direct(x));
-                #[cfg(feature = "diagnostics")]
-                crate::passrec::after(list, recorded);
-                #[cfg(feature = "diagnostics")]
-                self.cells_after(list, cells);
-                #[cfg(feature = "diagnostics")]
-                self.note_views(list, false, None);
-                if ran {
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    DROPPED.fetch_add(1, Ordering::Relaxed);
-                    #[cfg(feature = "diagnostics")]
-                    dropped(self.pipeline);
-                }
-                self.queried(list, ran);
-                return;
+                dropped(self.pipeline);
             }
+            self.queried(list, ran);
+            return;
+        }
+        // A real mesh dispatch only where the host runs mesh shaders: the
+        // driver of a host without them refuses a list holding one at
+        // close, saying no more than that a command was invalid.
+        if p.mesh && !crate::host::host().is_some_and(|h| h.mesh_shaders()) {
+            once!("mesh dispatches: the host has no mesh shaders, they are dropped");
+            self.queried(list, false);
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            dropped(self.pipeline);
+            return;
         }
         self.flush_mesh_batch(list);
         let ran = self.prepare_for(list, false, true)
@@ -7185,7 +7207,15 @@ impl State {
             },
             None => None,
         };
-        let p_exec = if kind == MESH { self.quad_pipeline(p) } else { p };
+        // The quad mask variant of a mesh execution runs the emulation as
+        // the base does; one that has not got it runs the base's, so no
+        // real mesh execution is ever recorded where the host has none (S4).
+        let p_exec = if kind == MESH {
+            let variant = self.quad_pipeline(p);
+            if variant.mesh_emul.is_some() { variant } else { p }
+        } else {
+            p
+        };
         let emul_mesh = kind == MESH && p_exec.mesh_emul.is_some();
         let sig_kind = if emul_mesh { DISPATCH } else { kind };
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
