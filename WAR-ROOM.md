@@ -362,6 +362,22 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   telemetry can be lost on hard exits; copy `play.log` immediately after any
   crash and treat crashes.log as the survivor. Quad-mask WARNs during
   precompile = the known-benign class over the full variant sweep.
+- **E28 — world-entry crash is DETERMINISTIC tonight; dropped-indirect lead
+  (2026-12-09).** Second repro 22:37 via `series-s-deney-dred.cmd`: identical
+  sequence (mesh ring alloc 160 MB → audio first-commands → WARN
+  `indirect execution: dropped` stride=12 `args=[[10, 0, 2810996399, 32763]]
+  max=1` and stride=20 → ERROR close-fail 0x80004005, 0.2 s later). Two
+  identical repros = a trap at first world entry, not intermittent bad luck.
+  **Lead:** the dropped indirect signatures leave their argument buffers
+  unfilled; a later `ExecuteIndirect` reading garbage counts (2810996399 ≈
+  0xA7…​) is the invalid command the driver refuses at close. Family: E26's
+  indirect-group assumptions / mesh-emul silent drops. Fix direction (S4):
+  record dropped indirects with zeroed counts or emulate the two signatures,
+  never leave an arg buffer unwritten. **DRED did not arm in this run** (no
+  `device-removed data on` line at device create despite the whitelist + cmd
+  env): verify env propagation with a one-line probe tomorrow, then re-run
+  deney-dred for the faulting-command name. Menu before the crash: 59-61 fps,
+  p99 25.3 ms — v2.0+S1 health reconfirmed up to the trap.
 
 ## 3. Strike order
 
