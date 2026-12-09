@@ -378,3 +378,19 @@ card ms.
   Acceptance: gtaenjoyer (1060 6GB) sun/night lights, bob (1080 Ti) open-world
   flicker; measure with the §4 protocol (judder line, F9, crashes.log diff).
 
+## 8. Side quests
+
+- **i18n translation pipeline (research, 2026-12-09):** `docs/i18n-translation-pipeline.md`
+  (flash-agent research, no code touched). Headlines: locales are flat
+  `locales/<tag>.json` (405 keys × 9 langs, ICU `{0}` placeholders); English
+  lives twice (`en.json` + hard-coded defaults in `settings.rs`) → parity gate
+  proposed; render = GDI with system fonts only (Latin: Consolas→Segoe UI→
+  Tahoma; CJK: YaHei/JhengHei), silent truncation on overflow in the classic
+  overlay; recommended MT = Qwen3-8B via Ollama (temp 0) with Bergamot fallback
+  (NLLB excluded: CC-BY-NC vs GPL redistribution); optional bundled Noto Sans
+  SC/TC subsets (~752 Han glyphs in corpus) + fonttools glyph-coverage gate.
+  **Open questions for the maintainer:** (a) Turkish `to_uppercase()` gives
+  `i→I` not `İ` in new-menu headings — fix casing or drop auto-upcase?
+  (b) bundle fonts vs stay system-only? (c) review home: Weblate vs
+  per-language `review/<lang>.json` PRs; are MT drafts accepted at all?
+
