@@ -183,6 +183,44 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   cutscenes 22-48 fps, boat 13-24 fps, `dropped without a host pipeline` = 0
   (precompile holds), quad-mask WARN ×16 same hashes (benign), E4 view-heap
   null-slot WARN at start (count=1245184) reconfirmed.
+- **E23 — upstream recon: larpcity/larp (v1.1.11, 867 commits) +
+  iceboerg00/larp-amd 4.6 (2026-12-09, maintainer's links).** Both grow from our
+  CNF base `1c2a608`; **neither runs on Pascal** (larp-amd: "GTX 10 cards …
+  not supported: mesh shaders are needed"; larpcity troubleshooting documents
+  DXR tier 1.0 → "host ray tracing stays off, so indirectly lit places are
+  dark" — our night darkness is upstream's *expected* behaviour, no portable fix
+  exists for it; v1.6 ambient stays our mitigation). ⇒ port-only, their binaries
+  unusable on Ozan's rig. Findings:
+  (a) **S1 externally validated:** upstream's official advice for driving
+      hitches is `LARP_PIPELINE_WAIT_MS=8`; larp-amd ships it as a
+      "Problems → Pipeline wait → 8 ms" button.
+  (b) **Diagnostics knobs already in our tree** (grep-verified): `LARP_D3D12_DRED=1`
+      (names the faulting command + address on device removal → S4),
+      `LARP_STACKS_AT_KILL=1` + `LARP_TITLE_WATCHDOG=0` (freeze pair),
+      `LARP_BYTE_VIEWS=0` / `LARP_SHADER_REPLACE=0` / `LARP_AGILITY=0` (bisect
+      trio), `LARP_PIPELINE_CACHE_DIR`. Usable today, zero code.
+  (c) **NOT in our tree** (port queue → S10): `drawn-pipelines.txt` hot-PSO
+      residency (v1.1.11), `LARP_KEPT_MIPS_MB` (#641/#887), warm-manifest,
+      #464 settle() 5-s hitch removal (our `host.rs settle` still blocks),
+      v1.1.9 perf bundle (#926 once-per-submission buffer uploads — also the Vs
+      root-constant upload-path territory; review before re-adding Vs USER_ZERO),
+      larp-amd #906 `LARP_HEAP_FIRST_LANE` (Ps wave32 heap-index scalarization
+      for low-VA view-heap page faults #151/#636/#430 → E4 lead), #819 typed
+      null UAV (→ E21), live-quads gate #1039 (RDNA4 "rainbow glass/glow" fix;
+      adjacent to our quad-mask WARN cluster → spectacle-lens + neon-green band
+      A/B), #531 bounded parallel DXC builds.
+  (d) **Zero-code field knobs:** package `options.ini` currently
+      `stream_budget = default`, `frame_rate = 60`, `resolution = 1280x720`.
+      Upstream 8–12 GB advice: `stream_budget = 2500` (stops VRAM-eviction
+      hangs + title pool oscillation → E22 backlog, symptom-5 hypothesis);
+      `frame_rate = 30` A/B (a 60 pacing target on a 20-25 fps machine).
+      Upstream's softer-than-S8 shadow settings:
+      `directional_screen_space_shadow_quality=0`, `rt_directional_shadows=low`,
+      `shadow_soft_shadows=low`. Pagefile should be "System managed" (larp
+      commits ~11 GB).
+  (e) **Security:** larp-amd README warns bot accounts post malware `iex`/`irm`
+      one-liners in issue comments — never run scripts from issues; real fixes
+      ship in releases.
 
 ## 3. Strike order
 
@@ -263,7 +301,34 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   Maintainer question answered 2026-12-09: title has no shadow "off" (E18), so
   this must be layer-side. Awaiting green light.
 - **S4 — Crash chase.** Symbolize E5 RVAs from `target/release/larp.pdb`;
-  reproduce; fix or guard.
+  reproduce; fix or guard. Next repro run carries `LARP_D3D12_DRED=1` (+
+  `LARP_STACKS_AT_KILL=1` if it hangs) — both already in our tree (E23-b).
+- **S10 — Upstream port queue (E23 recon, 2026-12-09).** Each item = its own
+  scope-locked commit + §4 protocol; translation-level changes re-run
+  `precompile.cmd`. Ordered by expected value for the 20-25 fps flat-line goal:
+  1. **#464 settle() 5-s hitch removal** (v1.1.8; with #497) — periodic
+     stutter; pair with S1.
+  2. **v1.1.9 perf bundle** — #926 once-per-submission buffer uploads (doubles
+     as the Vs upload-path proof material), #899 AVX2 shadow diffing, #820
+     lock-free RangeSet, #811/#827/#868/#866 DirectStorage scratch reuse.
+     Upstream's measured RTX 3070 Ti A/B: +12 % median fps, −20 % p95, −21 %
+     p99, −41 % longest spike.
+  3. **#641/#887 `LARP_KEPT_MIPS_MB=512`** — 8-12 GB VRAM pressure relief →
+     folds into S3.
+  4. **`drawn-pipelines.txt` hot-PSO residency** (v1.1.11; 4 GiB commit-headroom
+     guard, `LARP_KEEP_DRAWN_PIPELINES=0` opt-out) — first-use driving hitches;
+     our precompile holds translations but not host-PSO creation residency.
+  5. **#531 bounded parallel DXC builds** — hardens the `LARP_PRELOAD_THREADS=2`
+     Pascal shield.
+  6. **View-heap/null family** — larp-amd #906 heap-first-lane (E4), #819 typed
+     null UAV (E21).
+  7. **Live-quads gate A/B** (#353/#430/#1039) — for the spectacle-lens and
+     neon-green-band artifacts, after the S6 verdicts.
+  8. **Cache hygiene** — #376 driver/adapter-scoped PSO blobs (matches our
+     blob-scope-dir practice).
+  Cross-check with S6 verdicts before porting the texture-fix class: #211 BC7
+  decode, #240 d16 integer view, the water-mosaic fix, #335 BRDF/LUT drop (also
+  a washed-cutscene-frame candidate).
 
 ## 4. Measurement protocol (every strike)
 
@@ -308,6 +373,12 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
 | `LARP_DSTORAGE_WORKERS` / `_STAGING_MB` | logical cores / 32 | decode pool (`dstorage.rs` L449, L363) |
 | `LARP_KEPT_CHECK` etc. | off (diag builds) | premise verifiers |
 | `LARP_MESH_EMUL_INDIRECT_GROUPS`, `LARP_DENORMALS`, `LARP_PRIORITY_BOOST` | see GTX_EDITION §2 | launch.ps1 whitelist |
+| `LARP_D3D12_DRED` | off | **in our tree** (`host.rs` L2794): names the faulting command/address on device removal — S4 runs carry it (E23-b) |
+| `LARP_STACKS_AT_KILL` / `LARP_TITLE_WATCHDOG` | off / on | **in our tree** (`crash.rs` L390, `run.rs` L695): freeze diagnosis pair |
+| `LARP_BYTE_VIEWS` / `LARP_AGILITY` | on / on | **in our tree**: `0` = element-wise views / Windows' own D3D12 runtime (device-removal bisect, E23-b) |
+| `stream_budget` (options.ini) | package = `default` | already honoured (`run.rs` L683); upstream 8-12 GB advice = `2500` (E23-d) — A/B next field run |
+| `frame_rate` (options.ini) | package = `60` | pacing target; A/B `30` on this machine (E23-d) |
+| `LARP_KEPT_MIPS_MB`, `LARP_KEEP_DRAWN_PIPELINES`, `LARP_HEAP_FIRST_LANE`, `LARP_NO_LIVE_QUADS`, `LARP_AUDIO_LOCK` | **not in tree** | upstream knobs of the S10 port queue (E23-c) |
 
 ## 6. Subsystem maps (agent reports)
 
