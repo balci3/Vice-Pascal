@@ -221,6 +221,64 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   (e) **Security:** larp-amd README warns bot accounts post malware `iex`/`irm`
       one-liners in issue comments — never run scripts from issues; real fixes
       ship in releases.
+- **E24 — Pascal-ecosystem sweep (2026-12-09, maintainer's ask: "Pascal için
+  bir mimari var mı").** Every other Pascal attempt found, and where we stand:
+  - **GabrieelDuart/GabeGTA6** (GTX 1060 6 GB fork): 509 title pixel shaders use
+    `SV_Barycentrics`/`attributeAtVertex` (Pascal lacks the feature); their
+    emulation cut refused pipelines 342→69 and "textures and skins improved".
+    **Our tree already has this** (`host.rs:141` caps + `set_host_barycentrics`
+    + cache-key bit; `io.rs` computed-barycentrics lowering) — and Ozan's
+    v1.7-run logs hold **zero `host pipeline: refused`** lines (only NGX/DLL/
+    byteviews informational hits). For scale: a 1080 Ti report on larpcity #703
+    had 1,273 graphics PSOs refused; GabeGTA6 runs 1.5-4 fps. **Our mesh-emul
+    path is the most complete Pascal implementation in the ecosystem** — no
+    binary or repo to adopt, only patterns to steal (below).
+  - **Same-crash cross-confirmation (S4):** GabeGTA6 dies with *"a host command
+    list did not close (0x80004005)"* after ~15 min and with device-hung
+    `0x887A0006` + nvlddmkm TDR 13/153 *while mesh-as-compute indirect draws
+    were in flight* — exactly our E5 class (command-list invalid close,
+    `nvwgf2umx` RVAs). VIctory issue #3 adds the hang shape: "loop guards on
+    nested loops, plus `v_readfirstlane` of values that aren't uniform". S4 is
+    an ecosystem-wide Pascal mesh-emul failure class, not a local mistake;
+    repro with `LARP_D3D12_DRED=1` (E23-b) to name the command.
+  - **Stale-scratch triangle guard (floating-geometry lead):** VIctory PR #1648
+    fixed what #961 found in-game: when `max_primitives` > threads, output
+    records above the last lane stay **uninitialized** and reused scratch
+    serves **stale triangles**; their guard = index words start bit-31-flagged
+    (culled) + quiet-NaN `SV_Position` for culled primitives. `mesh_emul.rs`
+    has no bit-31/pre-cull marker (grep: zero hits) — audit our output-buffer
+    recycling for the same hole → **S11-1** (candidate for the whip-antenna /
+    hood-quad / floating-debris class).
+  - **Lane-number trap:** Old Wolf v0.2.8 fixed "characters torn to pieces" on
+    GTX 10 by making emulated mesh shaders use **the console's lane numbers on
+    32-lane cards**; #1648 discussion: `WaveSize(64)` set from the console flag
+    makes Pascal refuse the compute PSO at create (pipeline drops with a
+    warning). Our zero-refusal log says we don't hit the refusal form; keep the
+    lane-numbering form in mind for any residual transform offsets.
+  - **Old Wolf (bymsec/victory-rx580) knob/pattern bag:** clouds+fog OFF =
+    **+35 % fps** at 1080p (clouds ~29 ms/frame on RX 580) → S11-2 cost A/B;
+    half-rate shadow maps **off by default** for character-shadow flicker
+    (matches our `LARP_HALF_SHADOW` analysis); **GPU hang guard / crash
+    blocklist** (a hang at one spot happens once; the drawn object is skipped
+    next launch) → S11-3 pattern for S4 mitigation; boat physics cap 33 ("boats
+    jumping or flying at low fps" — Ozan's boat route!); per-view buffer-copy
+    pooling (fixed "NVIDIA 3 fps"); indexed mesh draws skipping culled
+    primitives (+9 %); 6 GB profile keeps textures 300 MB under the card limit
+    (S3 input). Lesson from their v0.3.3→v0.3.4: a slow lighting shader
+    blacklisted by "Prepare" = permanently dark rooms — validates our
+    `dropped_once` re-wait guard (#335) and warns against skip-lists.
+  - **Green-band cross-hit:** GabeGTA6's prison scene shows "a huge green band"
+    + black head/neck too — our neon-green shallow band is a known Pascal
+    artifact class; theirs improved via barycentric emulation which we already
+    have ⇒ ours likely has a different root (stays S9/S6 candidate).
+  - Other Pascal forks seen, not yet mined: `Lanza17/VIctory-GTX1060-ES`,
+    `MixaNesto/victory-mesh-emulation` (compute + ring + indirect),
+    `kalinizer/victory-polaris` (32-lane `0x80070057` fix `bd5cd0f`,
+    `VICTORY_BIND_CACHE`), `DanShag/deVIant`, `notsoviktoer/VIctory-GTX10-MeshEmu`
+    (d3d12.dll proxy, 2-6 fps, dead end; its failed-PSO cache + `TdrDelay=20`
+    registry hint are the only takeaways). larpcity **#417** (open): the
+    upstream tracker for compute mesh fallback — our fork is ahead of it;
+    contribution candidate once the campaign stabilises.
 
 ## 3. Strike order
 
@@ -329,6 +387,25 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   Cross-check with S6 verdicts before porting the texture-fix class: #211 BC7
   decode, #240 d16 integer view, the water-mosaic fix, #335 BRDF/LUT drop (also
   a washed-cutscene-frame candidate).
+- **S11 — Mesh-emul hardening (E24 ecosystem patterns).**
+  1. **S11-1 — stale-scratch audit:** read `mesh_emul.rs` output-buffer
+     recycling against VIctory #1648's guard (index words pre-flagged culled,
+     records above the last lane never trusted, quiet-NaN position for culled
+     primitives). If our ring can serve a previous draw's records → that is a
+     floating-geometry source (whip antenna, hood quad, debris class) and gets
+     the bit-31-style guard. Audit first, then decide — no blind port.
+  2. **S11-2 — cloud/fog cost A/B:** Old Wolf measures clouds ~29 ms/frame on
+     RX 580 (+35 % fps when off). One `series-s-deney-bulut.cmd` run with the
+     title's cloud/fog paths at their cheapest (settings or `LARP_LEAVE_OUT`
+     family isolation) on the boat route; if the win is real on Pascal, ship a
+     knob.
+  3. **S11-3 — hang-guard pattern (S4 mitigation):** Old Wolf's crash blocklist
+     (record the drawn object at a hang; skip it next launch; clearable). Only
+     after the DRED repro names our hang's command class — the blocklist keys
+     on what DRED reports.
+  4. **S11-4 — boat physics cap:** below ~30 fps the title's boats go wild
+     (Old Wolf caps physics at 33). Repro check on the boat route; if seen,
+     a settings/layer cap is a tiny quality-of-life win for Ozan's commute.
 
 ## 4. Measurement protocol (every strike)
 
