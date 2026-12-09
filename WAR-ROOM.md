@@ -305,10 +305,52 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
     registry hint are the only takeaways). larpcity **#417** (open): the
     upstream tracker for compute mesh fallback — our fork is ahead of it;
     contribution candidate once the campaign stabilises.
+- **E26 — S11-1 audit verdict: PARTIALLY VULNERABLE, one bounded stale-index
+  hole (agent B, 2026-12-09).** Emul dispatches write into a process-wide ring
+  (vertex/index/args/counters slices per draw; args+counters zeroed per epoch,
+  vertex+index **never cleared** by design). Index count = args word 0,
+  accumulated atomically by wave-compacted appends, so trailing stale records
+  are unreachable **except on slice index-capacity overflow**: the leader's
+  `atomicUMin(args[0], max_indices)` clamp (`lower.rs:14509-14525`) makes the
+  draw promise `max_indices` words while lanes with `end_i > max_indices` skip
+  writes (`:14538-14544`) ⇒ gap `[W, max_indices)` (< 96 words ≈ **≤31 stale
+  triangles**, wave32) is drawn with the current PSO, deterministically every
+  frame while the condition holds. Triggers: indirect dispatch whose real GPU
+  group count exceeds the `LARP_MESH_EMUL_INDIRECT_GROUPS` default 512/record
+  assumption, or a direct dispatch clamped by the ring budget. The #1648
+  born-culled guard exists **only in the native-mesh path** (`lower.rs:6250-6303`,
+  exact rationale comment); emul returns before it (`:6248`). No quiet-NaN
+  defence: unpack VS forwards unconditionally (`mesh_vs.rs:135-176`).
+  **Artifact correlation:** dark quad on police-car hood = best match (small
+  coherent stable stale cluster); floating debris over water = plausible
+  (indirect crowd/foliage groups > 512); whip antenna = **unlikely** here
+  (stays E20's stale-Vs-constants/#433 suspicion). **Zero-code field A/B:**
+  `series-s-deney-ring.cmd` (`LARP_MESH_EMUL_INDIRECT_GROUPS=4096`, in the
+  launch.ps1 whitelist) — hood-quad/debris vanishing confirms the diagnosis
+  without a build. **Patch sketch (queued, shader-side ~15 lines,
+  `lower.rs:14498-14565`):** move the append cursor to counters dword 1,
+  publish true written end via `atomicMax(args[0], …)` rounded to a multiple
+  of 3, delete the UMin clamp ⇒ count can never exceed writes; optional
+  belt-and-braces = zero the index buffer in `record_epoch_reset`
+  (`mesh_emul.rs:329-344`, 16/32 MiB VRAM copy per epoch, only if field A/B
+  can't confirm). Residual notes: two concurrently-recorded lists start
+  cursors at 0 (safe only under same-queue serialization, flush points
+  `list.rs:158-164,471-478,574-581`); first-epoch overflow reads
+  never-initialized memory; multi-export vertex writes collapse onto slot
+  `flat` (`lower.rs:14301`); non-overlapping per-primitive PS inputs
+  zero-filled (`mesh_vs.rs:97-108,165-176`).
 
 ## 3. Strike order
 
-- **S1 — Pacing shield.**
+- **S1 — Pacing shield. IMPLEMENTED v2.0 (2026-12-09, agent A + orchestrator
+  review):** `make.rs:368-428` (default 8 ms budget, `0` = old selection,
+  garbage → default + warn), `make.rs:1290-1353` + `1404-1419` (steady/hold
+  split, `LARP_HOLD_THREADS`, hold clamped ≥ steady so the Pascal shield can
+  never shrink), boot log lines with `steady_from`/`hold_from`, 2 new tests
+  (9/9 pass), `cargo check` EXIT=0. `ready()`/`dropped_once`/`lasting()`
+  untouched by design. Package: `launch.ps1` whitelist carries both new names;
+  `series-s.cmd` unchanged (its `PRELOAD_THREADS=2` now means steady-only ⇒
+  menu prewarm returns to the 12-worker formula on Ozan's rig).
   1. `LARP_PIPELINE_WAIT_MS`: make the worker-only budgeted wait the **default**
      (8 ms; its `dropped_once` guard, fix #335, already re-waits a dropped
      pipeline in full next time); `0` restores today's selection (E14). Keeps
@@ -458,9 +500,9 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
 
 | Knob | Default here | Note |
 |---|---|---|
-| `LARP_PIPELINE_WAIT_MS` | unset = unbounded | S1 flips default to 8 |
-| `LARP_PRELOAD_THREADS` / `_CPU` | formula | series-s.cmd forces 2 (Pascal shield) |
-| `LARP_HOLD_THREADS` | (new, S1) | menu-hold worker count |
+| `LARP_PIPELINE_WAIT_MS` | **8 (v2.0, S1)** | `0` = old selection; garbage → default + warn (`make.rs:373-428`) |
+| `LARP_PRELOAD_THREADS` / `_CPU` | formula | **steady (in-game) count only** since v2.0; series-s.cmd forces 2 (Pascal shield) |
+| `LARP_HOLD_THREADS` | hold formula, ≥ steady | menu-hold worker count (v2.0, S1); same vocabulary as PRELOAD |
 | `LARP_SHADER_LOOP_LIMIT` | per-stage 128/258/4096 (pixel/mesh/compute); env overrides all | museum: 16 = confetti (E8); abort semantics E12 |
 | `LARP_LOOP_REPORT` | off | enumerate limit-hit programs (diag) |
 | `LARP_SHADOW_LIFT` | **0.45 on non-RT**, 0 on RT; series-s sets 0.2 | `planes.rs:105-133` |
@@ -615,6 +657,26 @@ card ms.
 
 ## 7. Change log
 
+- **v2.0 (2026-12-09) — S1 pacing shield (agent A + orchestrator line-by-line
+  review).** Worker-only wait budget is now the **default**: 8 ms per frame for
+  non-lasting graphics pipelines (`LARP_PIPELINE_WAIT_MS`; `0` restores the old
+  selection; garbage → default + warn; `dropped_once` re-wait and the
+  `lasting()`/`waits_for_all()` unbounded path untouched). Worker-count split:
+  `LARP_PRELOAD_THREADS`/`_CPU` now set the **steady (in-game)** count only —
+  series-s.cmd's `2` stays the Pascal hang shield — while the menu-hold count
+  returns to the `hold_workers_for()` formula (12 on Ozan's rig) unless
+  `LARP_HOLD_THREADS` overrides it (clamped ≥ steady so the shield can never
+  shrink). Boot log gained `steady_from`/`hold_from` fields. Files:
+  `crates/larp-gpu/src/pipeline/make.rs` (+141/−33), `docs/environment-variables.md`
+  (+3/−2). Evidence: 9/9 tests pass, `cargo check --workspace` EXIT=0,
+  `cargo build --release -p larp` EXIT=0 (44.9 s), package `bin\larp.exe` =
+  v2.0, SHA-256 `B60269C9…51D69`, EXE_MATCH=True, `larp-v20.exe` kept beside
+  v17/v18/v19. **No `shaders/replace` change ⇒ no DXC-variant / shader-replace
+  refresh; runtime-only change ⇒ pipeline blobs stay valid, no precompile
+  needed.** Package: `bin\launch.ps1` whitelist += `LARP_HOLD_THREADS`,
+  `LARP_PIPELINE_WAIT_MS`; new `series-s-deney-ring.cmd` (E26 A/B). Field plan:
+  run 1 `series-s.cmd` (pacing verdict vs the E22 p99 band), run 2
+  `series-s-deney-ring.cmd` (hood-quad/debris → E26 confirmation).
 - **v1.9 (`857134b`, 2026-12-09) — USER_ZERO narrowed to the pixel stage.**
   Bisect verdict (E20): v1.8's all-graphics-stages gate detached character
   heads/hair over water and washed a cutscene frame on our mesh-emul path;

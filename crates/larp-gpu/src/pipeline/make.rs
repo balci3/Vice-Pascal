@@ -365,22 +365,63 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
-fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
-    let ms = raw?.trim().parse::<u64>().ok()?;
-    (ms > 0).then(|| Duration::from_millis(ms))
+/// The per-frame wait budget while `LARP_PIPELINE_WAIT_MS` is unset: 8 ms
+/// of worker-only wait ([`wait_budgeted`]) for the non-lasting graphics
+/// pipelines. A pipeline the budget dropped is waited for in full at its
+/// next ask (`dropped_once`, fix #335), so a draw is lost to it at most
+/// once per pipeline, never forever.
+const DEFAULT_PIPELINE_WAIT: Duration = Duration::from_millis(8);
+
+/// What `LARP_PIPELINE_WAIT_MS` holds, in ms: `None` when the env is
+/// unset, empty or not a number ([`pipeline_wait_budget`] then keeps the
+/// default, with a warning for a value it could not read).
+fn parse_wait_ms(raw: Option<&str>) -> Option<u64> {
+    raw?.trim().parse::<u64>().ok()
 }
 
-/// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+/// The wait budget from what `LARP_PIPELINE_WAIT_MS` asks
+/// ([`parse_wait_ms`]): `0` is off — the old selection returns, unbounded
+/// [`wait_for`] where [`waits_for_all`] and the frame's shared
+/// [`WAIT_BUDGET`] elsewhere — unset is the default
+/// ([`DEFAULT_PIPELINE_WAIT`]) and any other count is itself.
+fn wait_budget_for(asked: Option<u64>) -> Option<Duration> {
+    match asked {
+        Some(0) => None,
+        Some(ms) => Some(Duration::from_millis(ms)),
+        None => Some(DEFAULT_PIPELINE_WAIT),
+    }
+}
+
+/// The per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
+/// non-lasting graphics pipelines: they wait for a worker within it
+/// ([`wait_budgeted`], never compiling on a title thread). The default is
+/// 8 ms ([`DEFAULT_PIPELINE_WAIT`]); an env value overrides it and `0`
+/// restores the old selection. Lasting pipelines — the computes and the
+/// bake draws — are never budgeted: two cold runs that dropped their
+/// first frames' work stayed wrong for minutes ([`waits_for_all`]).
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
-        if let Some(d) = budget {
-            tracing::info!(
-                budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
+        let raw = std::env::var("LARP_PIPELINE_WAIT_MS").ok();
+        let asked = parse_wait_ms(raw.as_deref());
+        if asked.is_none() && let Some(set) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            tracing::warn!(
+                value = %set,
+                "pipelines: LARP_PIPELINE_WAIT_MS is not a number of ms; the default wait budget applies"
             );
+        }
+        let budget = wait_budget_for(asked);
+        match budget {
+            Some(d) => tracing::info!(
+                wait_ms = d.as_millis() as u64,
+                from = if asked.is_some() { "LARP_PIPELINE_WAIT_MS" } else { "default" },
+                "pipelines: non-lasting graphics pipelines wait for a worker within a per-frame budget"
+            ),
+            None => tracing::info!(
+                shared_budget_ms = WAIT_BUDGET.as_millis() as u64,
+                "pipelines: LARP_PIPELINE_WAIT_MS=0 keeps the old wait selection: unbounded where the \
+                 title's watchdog is fed, the frame's shared budget elsewhere"
+            ),
         }
         budget
     })
@@ -1262,29 +1303,53 @@ fn next() -> Arc<Pending> {
 /// Fewer on a PC with less memory ([`default_workers_for`]), and more
 /// while the title is held at its menu ([`hold_workers_for`]): the second
 /// count, of which those past the first leave when the hold ends.
-/// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
-/// `low`, `medium`, `high`, `max` or a number.
+/// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets the steady
+/// (in-game) count: `low`, `medium`, `high`, `max` or a number. The
+/// menu-hold count keeps its formula — a steady count forced down for a
+/// driver that hangs on parallel in-game compiles still gets the full
+/// prewarm at the menu — unless `LARP_HOLD_THREADS` (the same words)
+/// sets it.
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib);
-    let env_val = std::env::var("LARP_PRELOAD_THREADS")
-        .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
-        .ok();
-    let asked = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+    let (preload_name, preload) = match std::env::var("LARP_PRELOAD_THREADS") {
+        Ok(v) => ("LARP_PRELOAD_THREADS", Some(v)),
+        Err(_) => ("LARP_PRELOAD_CPU", std::env::var("LARP_PRELOAD_CPU").ok()),
+    };
+    let asked = parse_thread_count(preload.as_deref(), logical);
+    let hold_asked = parse_thread_count(std::env::var("LARP_HOLD_THREADS").ok().as_deref(), logical);
+    let (workers, while_held) = worker_counts_for(asked, hold_asked, logical, ram_gib);
+    let steady_from = if asked.is_some() { preload_name } else { "formula" };
+    let hold_from = match hold_asked {
+        Some(n) if n >= workers => "LARP_HOLD_THREADS",
+        Some(_) => "LARP_HOLD_THREADS, raised to the steady count",
+        None if hold_workers_for(logical, ram_gib) >= workers => "hold formula",
+        None => "hold formula, raised to the steady count",
+    };
+    tracing::info!(
+        workers,
+        while_held,
+        logical,
+        ram_gib = ?ram_gib,
+        steady_from,
+        hold_from,
+        "host pipeline workers: started"
+    );
+    (workers, while_held)
+}
+
+/// What a worker-count env asks for: `low`, `medium`, `high` or `max`
+/// (scaled to `logical` processors), or a number, 1 to 32. `None` when it
+/// is unset or none of those (the formula applies).
+fn parse_thread_count(raw: Option<&str>, logical: usize) -> Option<usize> {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => Some((logical / 4).max(1)),
         Some("medium" | "med") => Some((logical / 2).max(2)),
         Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
         Some("max" | "full") => Some(logical.clamp(2, 32)),
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
-    };
-    let (workers, while_held) = match asked {
-        Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
-    };
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
-    (workers, while_held)
+    }
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
@@ -1334,6 +1399,23 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 /// else then, and the workers stay below its threads' priority.
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+}
+
+/// The steady and the menu-hold worker counts from what the two envs ask
+/// ([`parse_thread_count`]): each unset count keeps its formula
+/// ([`default_workers_for`], [`hold_workers_for`]), and the hold count is
+/// never below the steady one — only the workers past the steady count
+/// leave when the hold ends ([`leaves`]), and spawning fewer than it would
+/// silently lower it.
+fn worker_counts_for(
+    asked: Option<usize>,
+    hold_asked: Option<usize>,
+    logical: usize,
+    ram_gib: Option<u64>,
+) -> (usize, usize) {
+    let steady = asked.unwrap_or_else(|| default_workers_for(logical, ram_gib));
+    let while_held = hold_asked.unwrap_or_else(|| hold_workers_for(logical, ram_gib)).max(steady);
+    (steady, while_held)
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
@@ -1549,15 +1631,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_wait_budget_handles_opt_in_values() {
-        assert_eq!(parse_wait_budget(None), None);
-        assert_eq!(parse_wait_budget(Some("")), None);
-        assert_eq!(parse_wait_budget(Some("0")), None);
-        assert_eq!(parse_wait_budget(Some(" 0 ")), None);
-        assert_eq!(parse_wait_budget(Some("-5")), None);
-        assert_eq!(parse_wait_budget(Some("invalid")), None);
-        assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
-        assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    fn wait_budget_defaults_to_eight_ms_and_zero_keeps_the_old_selection() {
+        assert_eq!(parse_wait_ms(None), None);
+        assert_eq!(parse_wait_ms(Some("")), None);
+        assert_eq!(parse_wait_ms(Some("-5")), None);
+        assert_eq!(parse_wait_ms(Some("invalid")), None);
+        assert_eq!(parse_wait_ms(Some("0")), Some(0));
+        assert_eq!(parse_wait_ms(Some(" 12 ")), Some(12));
+        // Unset (or a value nothing could read): the default; 0: off; a count: itself.
+        assert_eq!(DEFAULT_PIPELINE_WAIT, Duration::from_millis(8));
+        assert_eq!(wait_budget_for(None), Some(DEFAULT_PIPELINE_WAIT));
+        assert_eq!(wait_budget_for(Some(0)), None);
+        assert_eq!(wait_budget_for(Some(8)), Some(Duration::from_millis(8)));
+        assert_eq!(wait_budget_for(Some(500)), Some(Duration::from_millis(500)));
     }
 
     #[test]
@@ -1647,6 +1733,28 @@ mod tests {
         assert!(!leaves(9, 9, true));
         assert!(leaves(9, 9, false));
         assert!(leaves(11, 9, false));
+    }
+
+    #[test]
+    fn preload_threads_sets_the_steady_count_and_the_menu_hold_keeps_its_formula() {
+        assert_eq!(parse_thread_count(None, 32), None);
+        assert_eq!(parse_thread_count(Some("low"), 32), Some(8));
+        assert_eq!(parse_thread_count(Some(" Medium "), 32), Some(16));
+        assert_eq!(parse_thread_count(Some("high"), 32), Some(24));
+        assert_eq!(parse_thread_count(Some("max"), 32), Some(32));
+        assert_eq!(parse_thread_count(Some("2"), 32), Some(2));
+        assert_eq!(parse_thread_count(Some("40"), 32), Some(32));
+        assert_eq!(parse_thread_count(Some("nonsense"), 32), None);
+        // A 32-thread PC with 31 GiB: both formulas give 12.
+        assert_eq!(worker_counts_for(None, None, 32, Some(31)), (12, 12));
+        // A steady count forced to 2 (a driver that hangs on parallel in-game
+        // compiles) keeps the menu-hold formula; LARP_HOLD_THREADS overrides
+        // it, never below the steady count.
+        assert_eq!(worker_counts_for(Some(2), None, 32, Some(31)), (2, 12));
+        assert_eq!(worker_counts_for(Some(2), Some(4), 32, Some(31)), (2, 4));
+        assert_eq!(worker_counts_for(Some(2), Some(1), 32, Some(31)), (2, 2));
+        // A steady count past the hold formula raises the hold with it.
+        assert_eq!(worker_counts_for(Some(24), None, 32, Some(31)), (24, 24));
     }
 
     #[test]
