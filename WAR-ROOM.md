@@ -1,0 +1,380 @@
+# WAR-ROOM — NO:RT Stability Campaign
+
+**Motto: NO:RT.** Ray tracing does not exist for us. Everything below serves one
+goal: **a playable, stable build** — steady 20–25 fps, flat frame times (no ms
+spikes), on the 6–11 GB Pascal/first-gen-RT band (GTX 1060 6GB / 1080 Ti 11GB).
+Graphics quality is not a scoring category: GTA 5 / PS3-era looks are acceptable.
+GTX 960 4GB is noted but not a design target.
+
+This document is the living memory of the campaign. Every session starts here.
+Evidence first, hypotheses second, fixes third, measurements always.
+
+---
+
+## 1. Evidence ledger (2026-12-09, Ozan's rig: Pascal NVIDIA, 32 threads / 31 GiB, NO:RT + mesh-emul active)
+
+Source logs: `play.log`, `play.log.err`, `crashes.log` (package `CNF-Larp`),
+launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
+
+- **E1 — Boot-window spikes.** L85-86: over 231 frames: median 16.7 ms but
+  **p99 231.8 ms, max 639.2 ms**, largest frame-to-frame change 628.8 ms, while
+  **101,724 pipelines were still being made**. L36: draws/dispatches **wait for
+  every pipeline being made, however long** — this build's watchdog is fed, so
+  the unbounded path is active (E14 has the exact path selection;
+  `LARP_PIPELINE_WAIT_MS` budget is opt-in).
+- **E2 — Menu pacing is perfect.** L90-91 and L130-131: median 16.7, p99 17.3–17.4,
+  max 17.6 ms, 60 fps. ⇒ **All user-visible problems are open-world-load
+  problems**: streaming, new pipeline variants, GI work — not the present path.
+- **E3 — Pipeline workers = 2.** L24 `workers=2 while_held=2` on a 32-thread box
+  (formula would give 12). Cause: `series-s.cmd` sets `LARP_PRELOAD_THREADS=2`.
+  Its comment records a real measurement: *multi-threaded **in-game** compiles
+  hang the GTX 10 (Pascal, nvwgf2umx) driver; offline precompile runs 8.*
+  Consequence: slow prewarm (larpcity #4508 signature: ~70–270 pipelines/min)
+  and in-game variant compiles trickle → spikes (E1).
+- **E4 — NVIDIA view-heap ceiling clamps half the title's descriptor slots to
+  null.** L25 + L37: host view heap holds 1,000,000 views (NVIDIA cap;
+  `PORTABLE_VIEWS`, `descriptor/host.rs:257`); title slots end at
+  `title_end(1M) = 606,782`; **the title asked for 1,245,184 slots** ⇒ 638,402
+  title slots read the null slot on every NVIDIA card. AMD hosts take
+  `UNCAPPED_VIEWS = 2,097,152` ⇒ everything fits there. Candidate structural
+  cause of NVIDIA-only texture corruption / pixelation. **Needs measurement
+  before any fix:** diagnostics feature's `DEVICE_WRITES` (highest title slot a
+  device call wrote) on a diag build.
+- **E5 — Reproducible driver crash.** `crashes.log`: 2× `0xc0000005` at
+  `nvwgf2umx.dll+0x6c0aea` (read 0x18, rcx=0) through `larp.exe+0x3053c4 →
+  +0x30c914 → +0x3da194` → title threads; plus one command-list close failure
+  `0x80070057`. Symbolize the three larp.exe RVAs from `target/release/larp.pdb`.
+- **E6 — Settings fight the motto.** `play.log` L16/L28: under NO:RT the run
+  carries `global_illumination_quality=ultra`, `directional_shadow_quality=ultra`,
+  `local_shadow_quality=ultra`, `lighting_quality=high`, `particle_quality=ultra`,
+  `tessellation=high` (title's own defaults were medium/low) — pure ms + VRAM
+  waste for a fallback GI. Meanwhile `tex_lod_scale_* = 0.25…0.5` biases mips
+  down (pixelated/mosaic look) and `stream_budget = default` (3977 MB, Series S)
+  on cards that cannot hold it.
+- **E7 — Pacing chain has three bosses.** `frame_rate=60` (options.ini /
+  LARP_FRAME_RATE) + FSR frame generation 2x + `desired_fps=30` in settings.
+  Present interval 16.667 ms (L23). Decide one authority for the 20–25 fps target.
+- **E8 — Museum note (series-s-fast.cmd).** `LARP_SHADER_LOOP_LIMIT=16` cuts BVH
+  walks but leaves loop outputs half-written → colored confetti speckle (worse
+  than leave-out). Knob stays in exe, default 2^20 = neutral. Real fix path:
+  early-miss store surgery (v1.5 shelf). Do not re-litigate the loop limit.
+- **E9 — Unbounded wait is not naive.** `make.rs:389-414`: two cold runs that
+  dropped first-frame work (hair strands, sky/light caches) stayed wrong for
+  minutes. Hence `lasting()` pipelines always wait; the opt-in budget only ever
+  skips **non-lasting graphics** pipelines. Any default change must keep that
+  distinction.
+- **E10 — The "0.35" clean-miss ambient is 0.175f (agent A, Finding A).** All six
+  gather families store `1043542835u` = `0x3E333333` = **0.175f**; the intended
+  0.35f is `0x3EB33333` = `1051931443u` (a `B` nibble went missing; `git show
+  663ad22` confirms the 0.5→0.35 commit wrote the wrong constant). Comments say
+  `// 0.35f`, `GTX_EDITION.md:34` documents 0.35. The gathers are **the only
+  indoor light source under no-rt** ⇒ interiors/night are half as bright as
+  tuned. Sites: `3592426e3e9142d8.compute.hlsl:8306-8308` (+ guard fold
+  :8314-8316), `aeb93e08:3776-3778`, `36f04a4e:2901-2903`, `3d121c93:1395-1397`,
+  `b58eb3ca:7383-7385`, `a74a0746:3081-3083`.
+- **E11 — Neighbor-voxel fill encodes a different ambient, unmasked (agent A,
+  Finding B).** `3592426e3e9142d8.compute.hlsl:7586-7587` (+7 sibling sites)
+  write `elem[+2]=asfloat(330u)`, `elem[+3]=asfloat(169u)` = pack of chan 10
+  (=0.35) **unmasked**, while the cell's own record stores elem2 **masked to 8
+  bits** (`_6399 = 255 & _6379`, :8325) of chan 5 (=0.175). Bit 8 of 330 leaks
+  into the reconstructed 15-bit pack (decodes R10 **G18** B10: greenish, ~1.8×).
+  Two inconsistent encodings adjacent in the GI cache ⇒ spatial mottling that
+  moves as probes allocate/expire ⇒ open-world boiling/flicker.
+- **E12 — Loop-limit abort kills lanes without stores (agent A, Finding C).**
+  `larp-shader/src/emit/lower.rs:14562-14565` (limit → abort block),
+  `:14761-14775` (abort = `discard` / plain `Ret` — **no output stores**),
+  `:14657-14667` (conditional back edges exit with partial state). On Pascal no
+  host BVH exists, walks iterate zeroed/stale title memory; which lanes get cut
+  is data-dependent per frame ⇒ hit/miss flips frame to frame (flicker), and cut
+  lanes leave consumers reading last frame's buffer (ghosts). Cut lanes also
+  burn up to 4096 iterations (compute default, `lower.rs:14735-14740`) = cost.
+  This is exactly the "early-miss store surgery" the museum note (E8) names as
+  the real fix, on the v1.5 shelf.
+- **E13 — The v1.4 NaN/Inf guard cannot fire (agent A, Finding H).** The guard
+  tests the constants the preceding `#ifdef LARP_NO_RT` block just assigned
+  (`3592426e:8306-8316`): `isnan(const)||const>1.0` is always false. Ruled out
+  as a flicker source; and real NaN radiance from the evaluation path is **not**
+  guarded, contrary to commit `7ba484b`'s message.
+- **E14 — The wait-path truth (agent C).** Default (no env) is a **500 ms shared
+  per-frame budget** (`make.rs:322`, `WAIT_BUDGET`), graphics compiled on the
+  waiting thread; **unbounded** `wait_for` only where `waits_for_all()` — i.e.
+  where the title's watchdog heartbeat is known (`make.rs:389-414`). Ozan's log
+  L30 shows the watchdog feeder active ⇒ **his runs take the unbounded path**.
+  The opt-in `LARP_PIPELINE_WAIT_MS` path (`wait_budgeted`, `make.rs:1142-1148`)
+  waits only for a *worker* (never compiles on the title thread) and carries the
+  `dropped_once` guard (fix #335, `c048b3a`: a budget-dropped pipeline is waited
+  for in full next time) ⇒ safe default-flip candidate.
+- **E15 — FG pacing degrades when generation is slow (agent C).** The #186 fix
+  (`dlssfg.rs:1787-1876`, pacer thread, anchor-from-made) shifts waiting pictures
+  by at most `interval/4` (`:1841-1847`); when a generated frame takes longer
+  (heavy night frames) the cap saturates ⇒ old alternating-gap judder returns;
+  `catch_up` drops generated pictures when the title's next frame is late
+  (`:1112-1128`). Detect: F9 bracketed FG rate + `DROPPED/LATE/FAILED` counters.
+- **E16 — Night cost chain (agent C).** Night = more visible lights ⇒ (i) light
+  raster-classification dispatches (`CS_CalcRasterClassificationListCounts`, the
+  wave64 stall-guard pipelines of `101e63b`/`5cb4487`) on the critical per-frame
+  compute path; (ii) local shadow map + GI gather miss work (no-rt walk tails,
+  E12); (iii) night-only material/light pipeline variants **not in the prewarm
+  quad list** (`6a288ae` prewarms only previously-used variants) ⇒ first-use
+  compiles during play; (iv) more `Shadow::update` write-watch refreshes +
+  heap-feed copies per submission.
+
+## 2. Symptom → hypothesis matrix
+
+| # | User symptom | Leading hypothesis | Evidence | Status |
+|---|---|---|---|---|
+| 1 | Night lighting wrong / "sun lights" | (i) **E10**: indoor/GI ambient is 0.175 not 0.35 ⇒ half-bright interiors & night; (ii) ambient is a compile-time constant: no sky/sun/time-of-day term at all; (iii) `shadow_lift` 0.45 default (non-RT) washes dark frames (`planes.rs:74-97`) | E10; agent A §1.3, §5E | **fixed v1.6 `d6e10e6`** — field acceptance pending (night/interior brightness) |
+| 2 | Night outdoor FPS collapse | (i) first-use compiles of night-only variants during play (E16-iii, 2 workers, unbounded waits E1/E14); (ii) light raster-classification + local-shadow dispatches on the critical compute path (E16-i); (iii) no-rt walk tails where gathers miss most (E12/E16-ii); (iv) FG anchor cap saturates on heavy frames (E15) | E1, E3, E12, E14, E15, E16 | S1 + S2-3 |
+| 3 | ms spikes / judder | (i) unbounded pipeline waits (E1); (ii) 64 MiB texheap made on the calling thread mid-burst (`texheap.rs` L114-163); (iii) drain-side sync detile when >256 MiB uploads queue (`texevents.rs` L104-107, L850-911); (iv) trim→re-stream thrash loop | E1; agent B §5d | **S1** + S3 |
+| 4 | Daytime texture corruption | (i) E4 null-clamped title descriptor slots past 606,782 (NVIDIA-only); (ii) swizzle-mode shortcut for ttpf textures (`larp-hle/src/modules/xg.rs` L50-68, self-flagged *"Revisit if streamed textures come out scrambled"*); (iii) kept-store name premise: day/night variants sharing a name show the other's bytes | E4; agent B §5a | measure (diag `DEVICE_WRITES`, `LARP_KEPT_CHECK`), then S3 |
+| 5 | Object pixelation / mosaic + shimmer | (i) title pool starvation → its own `tex_stream_budget_lower_caps` oscillates caps (wrong `stream_budget` either way); (ii) v1.5 trim drops the **largest** among the 32 oldest kept → most-expensive re-streams, pop-in/mosaic while driving; (iii) min-mip clamp stuck coarse (`apps/larp/src/mips.rs` L399-404, premise `UNLANDED` L831-833); (iv) `tex_lod_scale` 0.25 bias + tiny internal res | E6; agent B §5b | S3 |
+| 6 | Daytime shadow flicker (in/out) + open-world light flicker | (i) **E11** neighbor-fill vs cell encoding mismatch (boiling); (ii) **E12** per-frame lane truncation flips + ghost stores; (iii) `LARP_HALF_SHADOW=1` drops odd-frame shadow maps = parity shimmer by design (`draw.rs:503-525`); (iv) NVIDIA 616.xx silently skips the cascade replacement (`shader_replace.rs:710-734`) | E11, E12; agent A §5B/F/G | **S2-2 fixed v1.6 `d6e10e6`**; residual: A/B `LARP_HALF_SHADOW`, NV 616.x fallback; E12 → S2-3 |
+| 7 | VRAM monster | (i) Series X default console budgets never capped at runtime (by design, `cardmem.rs` L32-38); (ii) v1.3 reserve holds up to 2 GiB free on ≤12 GiB cards; (iii) place_limit 80 % + 4 GiB mapped windows on big cards; (iv) alias sharing off ≥11 GiB; (v) ultra shadow/GI pools (E6) | E4, E6; agent B §5c | S3 |
+| 8 | Crashes (Pascal) | driver null deref via larp RVAs; command-list invalid close | E5 | S4 |
+
+## 3. Strike order
+
+- **S1 — Pacing shield.**
+  1. `LARP_PIPELINE_WAIT_MS`: make the worker-only budgeted wait the **default**
+     (8 ms; its `dropped_once` guard, fix #335, already re-waits a dropped
+     pipeline in full next time); `0` restores today's selection (E14). Keeps
+     `lasting()` waits untouched (E9).
+  2. Split worker counts: `LARP_PRELOAD_THREADS` keeps setting the **steady**
+     (in-game) count — series-s.cmd's `2` stays as the Pascal hang shield — but
+     the **menu-hold** count returns to the `hold_workers_for()` formula unless a
+     new `LARP_HOLD_THREADS` overrides it. Faster first-run/prewarm without
+     changing in-game compile concurrency. A/B on the Pascal rig: menu-hold
+     duration + hang watchdog.
+  3. Log both decisions at boot (they are already logged; extend the hold line).
+- **S2 — Lighting truth under NO:RT.**
+  1. **S2-1 — DONE (v1.6 `d6e10e6`, 2026-12-09):** `1043542835u` →
+     `1051931443u` (0.35f) at all 36 sites (6 families × 3 assignments + 3
+     guard folds); stale `// 0.5f` comments corrected. Three DXC variants
+     rebuilt; package `bin\shader-replace` refreshed (303/303 files verified
+     identical to build output). Field test: night/interior brightness.
+  2. **S2-2 — DONE (v1.6 `d6e10e6`):** all 8 neighbor sites now write
+     `asfloat(330u & 255u)` (=74) for elem2 — the cell's own masked encoding —
+     elem3 stays 169 (= `128|((10570>>8)&127)`), identical to the cell's for
+     0.35. Bit-8 leak cut. Field test: open-world boiling on 1080 Ti (bob).
+  3. **S2-3 (the v1.5 shelf, E8/E12):** early-miss store surgery — on loop-limit
+     abort, run the miss-path stores (clean-miss ambient + sentinel records)
+     before `Ret`/`discard`, so truncated lanes leave valid output instead of
+     last frame's bytes. Translator-level (`lower.rs` abort block) or per-family
+     epilogue; A/B with `LARP_LOOP_REPORT=1` diag build to enumerate hit programs.
+  4. **S2-4:** A/B `LARP_HALF_SHADOW=0` and check driver band for the cascade
+     replacement skip (Finding G) for residual daytime shadow shimmer.
+  5. Later (vision, not blocking): time-of-day-aware ambient term (sky tint) —
+     needs a title sun-state hook that does not exist yet (agent A §1.9).
+- **S3 — VRAM diet & descriptor truth.**
+  1. Measure E4 with a diagnostics build (`DEVICE_WRITES`: highest title slot a
+     device call wrote). If >606,782 is live traffic → design the fix (shrink
+     `SINGLES`/`STAGED`, or two-tier staging); if not, close E4 as benign.
+  2. Trim churn: read `KEPT_DROPPED` / `FROM_KEPT` / `NOT_FOUND` on a driving
+     route (diag line `mips.rs` L2696-2717). If churn confirmed, v1.6 candidate:
+     protect names re-requested within N seconds, or drop cheapest-to-restream
+     instead of largest.
+  3. Per-VRAM-class recommended profile (stream_budget, card_budget, shadow/GI
+     caps, tex_lod scales) consistent with the motto — shipped as **launcher
+     defaults**, not docs-only advice.
+  4. Drain-side sync detile: move the `Maker::Drain` fallback off the submitting
+     thread (or raise `BOUND` with a frame-time guard).
+  5. One diag run with `LARP_KEPT_CHECK=1` to clear the kept-store premise.
+- **S4 — Crash chase.** Symbolize E5 RVAs from `target/release/larp.pdb`;
+  reproduce; fix or guard.
+
+## 4. Measurement protocol (every strike)
+
+1. `play.log.err` "times between presents" windows: compare median / p95 / p99 /
+   max and change-p95 before vs after, same save, same route, day and night.
+2. Wait-episode lines (`host pipelines` episode report) and `being made` counts.
+3. F9 HUD: fps + VRAM row; note private bytes.
+4. `crashes.log` diff: zero new signatures.
+5. A/B via `series-s-deney-*.cmd` pattern; one variable per run.
+6. Streaming health lines to capture per run (agent B): cardmem account line
+   (`hostmem.rs` L405-475: target vs used, `KEPT_DROPPED`, `PAST_TARGET`),
+   kept-mip line (`mips.rs` L2696-2717), pager line (`pager.rs` L1001-1043:
+   `refused for the budget`, commit ms), and on diag builds the mip-stream line
+   with `starved`/`pressure`/`reserve` (`texevents.rs` L4881-4895).
+7. Lighting acceptance: bob (1080 Ti) light flicker, gtaenjoyer (1060 6GB) sun
+   lights — their yes/no after a build is the acceptance test for S2.
+8. Shader rebuild note: replacement DXILs compile at build time
+   (`apps/larp/build.rs`, dxc); any `shaders/replace/**.hlsl` edit needs a
+   rebuild + package `bin\shader-replace` refresh (base + `heap-2097152` +
+   `no-rt` variants).
+
+## 5. Knob inventory (living)
+
+| Knob | Default here | Note |
+|---|---|---|
+| `LARP_PIPELINE_WAIT_MS` | unset = unbounded | S1 flips default to 8 |
+| `LARP_PRELOAD_THREADS` / `_CPU` | formula | series-s.cmd forces 2 (Pascal shield) |
+| `LARP_HOLD_THREADS` | (new, S1) | menu-hold worker count |
+| `LARP_SHADER_LOOP_LIMIT` | per-stage 128/258/4096 (pixel/mesh/compute); env overrides all | museum: 16 = confetti (E8); abort semantics E12 |
+| `LARP_LOOP_REPORT` | off | enumerate limit-hit programs (diag) |
+| `LARP_SHADOW_LIFT` | **0.45 on non-RT**, 0 on RT; series-s sets 0.2 | `planes.rs:105-133` |
+| `LARP_HALF_SHADOW` | off | parity shimmer by design when on |
+| `LARP_NVIDIA_SHADOW_REPLACE` | auto-skip on NV 616-620 | `shader_replace.rs:710-734` |
+| `LARP_SHADER_REPLACE` | package folder | `0` = all translated (A/B bisect) |
+| `LARP_LEAVE_OUT` | unset | family A/B isolation (deney cmd'ler) |
+| `LARP_EXPOSURE` / `exposure` | 0 | live EV offset `planes.rs:139-151` |
+| `--stream-budget` / `menu_style.ini stream_budget` / options.ini | title console constant (X 6236 / S 3977 MB) | only ever **lowers** title pool + 10 category budgets (`pager.rs` L189-227) |
+| `--card-budget` / `card_budget` | system budget | caps cardmem budget → target/reserve/place-limit |
+| `texture_detail` / `LARP_TEXTURE_DETAIL` | full (0 drop) | band drop 0–2 (`hooks.rs` L1941) |
+| `LARP_ALIAS_SHARE` | auto: share iff budget < 11 GiB | `cardmem.rs` L307-327 |
+| `LARP_MESH_EMUL_RING_MB` | 80 MiB ≤10 GiB else 160 | `mesh_emul.rs` L22-24 |
+| `LARP_DSTORAGE_WORKERS` / `_STAGING_MB` | logical cores / 32 | decode pool (`dstorage.rs` L449, L363) |
+| `LARP_KEPT_CHECK` etc. | off (diag builds) | premise verifiers |
+| `LARP_MESH_EMUL_INDIRECT_GROUPS`, `LARP_DENORMALS`, `LARP_PRIORITY_BOOST` | see GTX_EDITION §2 | launch.ps1 whitelist |
+
+## 6. Subsystem maps (agent reports)
+
+### 6.1 VRAM / texture streaming (agent B, 2026-12-09)
+
+**Architecture (one line each):**
+| Concern | Module |
+|---|---|
+| Budget/target/reserve policy ("the brain") | `crates/larp-gpu/src/cardmem.rs` |
+| Kept-texture cache + v1.5 trim | `crates/larp-gpu/src/mips.rs` (`Store`) |
+| Streamed-texture heap pool (64 MiB D3D12MA) | `crates/larp-gpu/src/texheap.rs` |
+| Title stream-pool replacement (stream_budget) | `crates/larp-gpu/src/pager.rs` |
+| Mip-streaming title functions replaced whole | `apps/larp/src/mips.rs` |
+| Band (mip level) selection hook | `apps/larp/src/hooks.rs` (`stream_band` L1925-1974) |
+| Placed-view registry / uploads / `larp-textures` thread | `crates/larp-gpu/src/texevents.rs` |
+| Async read + zlib/BCPack decode | `crates/larp-hle/src/modules/dstorage.rs` |
+| Per-pool VRAM accounting (14 pools) | `crates/larp-gpu/src/hostmem.rs` |
+
+**Key policy facts (why the system behaves as it does):**
+- The layer **never steps the title's stream budget down at runtime**
+  (`cardmem.rs` L32-38): an earlier attempt made the title retry refused loads
+  tens of thousands of times per frame. Runtime relief = kept-cache drops +
+  `may_place` gating only.
+- Trim invariant (`mips.rs` L153-174, L1675-1702): drop until
+  `heap_free(+going 3 frames) ≥ used + reserve − target`. Measures **heap free
+  space**, not the OS figure. No budget figures ⇒ drop everything kept.
+- v1.5 (`mips.rs` L1704-1725): among the **32 oldest** kept, drop the **largest**.
+- v1.3 (`cardmem.rs` L147-157): reserve on ≤12 GiB = `clamp(budget/8, 768 MiB, 2 GiB)`.
+- Heaps return to the system only when **empty** (`texheap.rs` L165-170) ⇒
+  apparent VRAM stays reserve-high by design.
+- **No D3D12 residency management anywhere** (zero `Evict`/`MakeResident`
+  matches): past the system budget Windows spills to shared memory ⇒
+  seconds-long stalls, then device removal (`cardmem.rs` L5-9).
+- Upload path is async (dstorage workers → detile on worker → upload ops drained
+  at submission), **except** the `Maker::Drain` fallback when >256 MiB queued
+  (`texevents.rs` L104-107) and loaded textures (detile sync at place).
+
+**Ranked suspects (agent B):** trim invariant vs OS usage (#1), v1.5 largest-drop
+(#2), v1.3 reserve (#3), static-only stream_budget (#4), drain-side sync detile
+(#5), swizzle shortcut (#6), kept-store premises (#7), fail-open `may_grow` (#8),
+place_limit 80 % / 4 GiB windows (#9), min-mip clamp bookkeeping (#10), no
+residency management (#11), band-hook table fidelity (#12).
+
+### 6.2 Lighting / GI / shadows (agent A, 2026-12-09)
+
+**The six gather families** (`shaders/replace/*.compute.hlsl`, all carry the
+clean-miss ambient + NaN-guard + sentinel surgery; `WithFar` variants also the
+neighbor fill): `3592426e3e9142d8` (Primary_GatherVBuffer_WithFar),
+`aeb93e0888250bd3` (Primary_GatherVBuffer), `36f04a4ed0ad1d9b`
+(GatherAlphaVBuffer_WithFar), `3d121c93c7f9a057` (GatherAlphaVBuffer),
+`b58eb3ca6ee46427` (IrradianceCache_GatherVBuffer_WithFar),
+`a74a0746279f960d` (IrradianceCache_GatherVBuffer).
+GI record = 6×float4; elem[+2] low 8 bits of RGB555 pack, elem[+3] =
+`128 | high 7 bits`.
+
+**Reflection/trace families (sentinel-only):** `RaytraceVBuffer_*` binning set
+(`08e50a38`, `8e5d070d`, `0fa0a1fc`, `381ef164`, `41d94341`, `6d7fe774`,
+`be59cd59`), ScreenProbes BVH set (`f76abe01`, `d5f6125b`, `ca91c139`,
+`0f9382de`, `f22a76fc`, `9ac4b1d1`, `3adb6fc8`, `306e8053`), DeferredGather
+consumers (`47c46db3`, `645f9200`, `be1e7049`, `c44697c4` — header documents the
+sentinel contract).
+
+**Shadow path under no-rt:** rasterized sun cascades = replaced
+`CS_ShadowRenderTiledCascades` (`191ecaed66eea3b1`, skipped on NV 616-620 unless
+`LARP_NVIDIA_SHADOW_REPLACE=1`); RT shadow families (`RTShadowTrace32*` ×19,
+`TraceShadowRays_*` via `trace_shadow_rays.hlsli`, `RTDistantLODLightShadow`
+`b0f711280e298008`, distant temporal upsamplers `17829ac7`/`a1b20bc4`/
+`afeea48b`/`e8c96235`) all stub-miss ⇒ **no RT shadows at all**; indoors lit
+*only* by the gather clean-miss ambient; present-time `shadow_lift` (default
+0.45 non-RT) brightens crushed shadows (`planes.rs:31-133`).
+
+**Variant selection:** no-rt DXIL chosen when host RT tier < 1.1
+(`shader_replace.rs:216-229`); wide `heap-2097152` variant when view heap is 2^21
+(`descriptor/host.rs:279-317`); replacements compiled 3-way at build time
+(`apps/larp/build.rs:167-171`). Loop-limit instrumentation only on **translated**
+programs (`larp-shader/src/emit/lower.rs:14707-14775`); the 64 hand replacements
+implement the console's own caps.
+
+**Findings (ranked):** A = 0.175-not-0.35 ambient (E10); B = neighbor-fill
+encoding mismatch (E11); C = abort-without-stores truncation (E12); D = night
+dispatch load + 4096-iter walk tails; E = constant gray ambient + lift wash;
+F = half-shadow parity shimmer; G = NV 616.x cascade fallback; H = inert NaN
+guard (E13); I = v1.3 already fixed the zero-element UAV flicker (`008a92f`).
+
+### 6.3 Frame pacing / stalls (agent C, 2026-12-09)
+
+**Frame flow:** title drives its own loop through the console frame-timing device
+(`frame.rs` tick clock: origin event begins a frame, flip event gates present;
+absolute ticks, lateness never accumulates). Threads: update (`ingame_tick`,
+Reflex sleep) → render (`frame_post_frame_token`) → submit (queue + present).
+Recording threads' lists submit **sent ahead** (`host.rs late()`); present copies
+the title texture into the swap chain (`host.rs Host::present :13237-13471`,
+`Present(0, tearing)`); with FG on, `dlssfg.rs::present` takes over and the
+**pacer thread** (:1823-1876) spaces generated pictures from an anchor taken when
+the GPU *made* the first one (#186). FPS/judder metered in the presenter: the
+5-second **"times between presents … change from one to the next"** line is the
+primary judder metric (`host.rs:12849-12874`).
+
+**Wait-path selection (`make.rs ready() :334-366`):**
+1. `LARP_PIPELINE_WAIT_MS` set → `wait_budgeted` (worker-only wait, never compiles
+   on title thread; `dropped_once` guard #335 re-waits in full next time).
+2. else watchdog heartbeat known (`waits_for_all`) → **unbounded** `wait_for`
+   (compiles on the waiting thread; feeds watchdog). ← Ozan's runs (E14).
+3. else 500 ms shared frame budget (`WAIT_BUDGET :322`) + `wait_lasting` (4 s per
+   frame + 8 s bank) for once-work (hair, sky/light caches).
+
+**Prewarm:** menu hold queues `created-pipelines.bin` (+ quad variants only for
+keys in `quad-pipelines.txt`, `6a288ae`); input neutralized while held
+(`gameinput.rs:756`); world entry held at `wait_until_all_made` (:946-976);
+offline `larp precompile` (compute-first). Night-only variants absent from the
+quad list compile on first use in play (E16-iii).
+
+**Spike suspects (agent C triage order):** 1 first-use PSO waits in play;
+2 no-rt GPU loop tails (`lower.rs:603/:14735`, hang note :6501); 3 FG pacing
+(anchor shift cap `interval/4`, `catch_up` drops); 4 VRAM thrash (heap alloc +
+kept-texture churn); 5 night lighting compute (classification/shadow/GI
+dispatches, wave64-retry pipelines); 6 settle storms / title memory-value spin
+(`queue.rs:130-175`); 7 title `Sleep(1)` pool loops (`framewaits.rs`); 8 worker
+CPU contention; 9 diagnostics left on (`LARP_GPU_TIMING` forces sync submission!);
+10 input feel (8 ms poll, FG +1 frame, Reflex off by default).
+
+**Log grep kit (release/INFO):** frame line every 5 s (`fps, ms/frame … dropped
+per frame: N without a host pipeline (M being made)`); judder line every 5 s;
+`pipelines: every queued one is made, the title gets its input`; WARN `pipeline:
+a draw or dispatch is still waiting for it`; `stall: no frame begun for N s`;
+F9 panel (fps, frame-time graph, slowest 1 %, card busy %, VRAM used/target/
+budget, pipelines being made); window caption 1 s. DEBUG adds settles breakdown,
+mips-vs-target line, input change→present line, `LARP_CARD_TIMES` per-program
+card ms.
+
+## 7. Change log
+
+- **v1.6 (`d6e10e6`, 2026-12-09) — P0 lighting truth (S2-1 + S2-2).**
+  Scope: exactly six files, `shaders/replace/{3592426e3e9142d8, aeb93e0888250bd3,
+  36f04a4ed0ad1d9b, 3d121c93c7f9a057, b58eb3ca6ee46427, a74a0746279f960d}.compute.hlsl`
+  (44 insertions / 44 deletions). Verification: 36/36 sites now `1051931443u`
+  (`0x3EB33333` = 0.35f), zero `1043542835u` left; 8/8 neighbor elem2 writes
+  masked `330u & 255u` (=74), elem3 169 untouched and consistent with the cell;
+  zero stale `// 0.5f` comments. DXC three-variant rebuild via
+  `cargo build --release -p larp` (EXIT=0): base and no-rt hashes changed for
+  all six, heap-2097152 byte-identical **by construction** (the fixed blocks
+  are inside `#ifdef LARP_NO_RT`, excluded from those two variants). Package
+  `CNF-Larp\bin\shader-replace` refreshed from `target\shader-replace`:
+  303/303 shared files SHA-256-equal after copy, 0 mismatches.
+  `cargo check --workspace` EXIT=0.
+  **Package leftovers flagged, NOT touched (behaviour change ⇒ separate strike):**
+  `0aa7934094794dbf.compute.dxil` (+ its `heap-2097152` copy) has no source in
+  the tree anymore yet was still replaced at runtime (play.log L51);
+  `6871d6e4b3ac9a10.compute.interface` and `926c46bab3b86bd6.compute.interface`
+  are package-only (boot log `with_interface=7` = 5 tree + 2 extras).
+  Acceptance: gtaenjoyer (1060 6GB) sun/night lights, bob (1080 Ti) open-world
+  flicker; measure with the §4 protocol (judder line, F9, crashes.log diff).
+
