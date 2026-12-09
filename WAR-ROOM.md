@@ -378,6 +378,39 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   env): verify env propagation with a one-line probe tomorrow, then re-run
   deney-dred for the faulting-command name. Menu before the crash: 59-61 fps,
   p99 25.3 ms — v2.0+S1 health reconfirmed up to the trap.
+- **E29 — DRED was armed after all; the crash is a Close-failure DRED never
+  reports; debug-layer run flooded by warnings, errors-only knob built
+  (2026-12-10, ~01:00 TR).** Corrections and new facts: (1) E28's "DRED did
+  not arm" was WRONG — an ANSI-escape artifact hid the line; `play.log` of
+  the 22:36 run holds `device-removed data on (LARP_D3D12_DRED)` at device
+  create. DRED was on, but this crash class is a CPU-side
+  `ID3D12GraphicsCommandList::Close` failure (0x80004005), not a device
+  removal, so DRED produces nothing for it (`removal_data` only runs on
+  removal); E28's env-propagation probe is moot. (2) The right tool is the
+  debug layer: `fail()` (host.rs:1815) prints its first ERROR, and
+  `d3d12SDKLayers.dll` exists on the rig; `LARP_D3D12_DEBUG` added to the
+  launch.ps1 whitelist, `series-s-deney-debug.cmd` made. (3) The 01:0x run
+  reproduced the crash in ~1 min after loading (sooner than before — the
+  layer slows recording) and the layer logged ONLY warnings: ~4k lines of
+  deprecated-`CheckFeatureSupport` spam plus **11× `DispatchMesh: The current
+  Pipeline State ('[mesh …] [mesh-emul-draw]') is a Mesh Shader Pipeline
+  State. DispatchMesh() calls with a Vertex Shader set will do nothing`
+  (id=951, severity=2)**, then the Close-fail ERROR with NO layer error in
+  the queue ⇒ the message queue overflowed and the runtime's close error was
+  dropped before `log_messages` read it (no storage filter, no raised limit
+  in `create()`, host.rs:2044). (4) **Fix built (commit `f275d6c`):**
+  `LARP_D3D12_DEBUG_ERRORS` adds a storage filter denying WARNING/INFO/
+  MESSAGE severities (ERROR+CORRUPTION survive) and raises the message
+  count limit to 64k; docs updated; check+tests+build EXIT=0; package exe
+  SHA `12802E3F…`, EXE_MATCH=True, kept as `larp-v201.exe`; whitelist +=
+  the knob; deney-debug.cmd sets it. (5) **Side lead (own strike, do not
+  mix):** the DispatchMesh warnings expose `draw.rs:5344-5394` — when
+  `quad_pipeline(p)` returns a variant whose `mesh_emul` is none, a mesh
+  dispatch falls through to a REAL `DispatchMesh` on a Pascal host (does
+  nothing); those 11 draws are lost geometry. Also all recording calls
+  swallow their HRESULTs, so any invalid record surfaces only at Close.
+  Next: run `series-s-deney-debug.cmd` (v201) → the queue now keeps only
+  errors → the first `D3D12 debug layer:` ERROR names the invalid command.
 
 ## 3. Strike order
 
