@@ -132,6 +132,19 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
 | 7 | VRAM monster | (i) Series X default console budgets never capped at runtime (by design, `cardmem.rs` L32-38); (ii) v1.3 reserve holds up to 2 GiB free on ≤12 GiB cards; (iii) place_limit 80 % + 4 GiB mapped windows on big cards; (iv) alias sharing off ≥11 GiB; (v) ultra shadow/GI pools (E6) | E4, E6; agent B §5c | S3 |
 | 8 | Crashes (Pascal) | driver null deref via larp RVAs; command-list invalid close | E5 | S4 |
 
+- **E17 — S5 field results (2026-12-09, boat + police + cutscenes).** Wins: cutscene
+  characters now lit (v1.6 ambient confirmed on faces, 37 fps title in cutscene);
+  texture clarity up on walls/faces/interiors. Remaining: (a) shadow flicker
+  coming-and-going on textures/walls/faces/interiors; (b) white-then-black glitch
+  speckles on textures, temporal; (c) open-world boat still 12-16 fps title
+  (GPU 100 %, 6.1k draws) even at S5 — pixel/overdraw bound on water+foliage;
+  (d) ms spikes at ~3 load points (world/scene transitions). F9 rows decoded:
+  `ardışık düzen` = perf.pipelines (cumulative made, 4462→4481), `paylaşılan` =
+  perf.shared (NON_LOCAL budget, normal).
+- **E18 — No shadow "off" in the title.** `QUALITY` choices are
+  low/medium/high/ultra only (`larp-game/src/settings.rs:194`); "shadows
+  completely off" must be a layer-side knob (S8).
+
 ## 3. Strike order
 
 - **S1 — Pacing shield.**
@@ -195,6 +208,21 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
 - **S7 — Cutscene black characters.** A/B the gather families with
   `LARP_LEAVE_OUT` deney launchers on the police-station cutscene; find which
   family feeds ped probes there (v1.2 iter7 left it open).
+- **S8 — NO:RT shadow bypass knob (`LARP_NO_SHADOWS=1`, default off), spec:**
+  skip shadow-map rendering (square depth-only DSV draws at the four
+  `skip_half_shadow_dsv` sites in `draw.rs` + `list.rs clear_dsv`) and the raster
+  cascade dispatch family (`191ecaed66eea3b1` + translated siblings
+  `CS_ShadowRenderTiledCascadesAlpha/Misc`, `CS_ShadowUnifiedClearRaster`,
+  `CS_DensityShadowMapMips`), but KEEP a per-frame clear of the maps at the
+  unshadowed value so consumers read fully-lit instead of stale/garbage.
+  RT shadow families are already stubs under no-rt. Look = flat GTA5-style
+  lighting + `shadow_lift`; kills shadow flicker by removing what flickers;
+  cuts cascade render + trace cost. Risks: volumetrics sun shafts / water
+  specular masks go fully lit (washout) — tune with `LARP_SHADOW_LIFT`.
+  First implementation step: read the clear value + compare func semantics
+  (`list.rs clear_dsv`, shadow sampler compare) so "unshadowed" is provably lit.
+  Maintainer question answered 2026-12-09: title has no shadow "off" (E18), so
+  this must be layer-side. Awaiting green light.
 - **S4 — Crash chase.** Symbolize E5 RVAs from `target/release/larp.pdb`;
   reproduce; fix or guard.
 
