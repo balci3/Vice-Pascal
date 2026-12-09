@@ -412,6 +412,26 @@ card ms.
 
 ## 7. Change log
 
+- **v1.8 (`24fed89`, 2026-12-09) — ported upstream #433/#2811 (NVIDIA stale
+  user-data).** Internet trawl (maintainer's ask: "tek başımıza aramayalım")
+  found the ecosystem had already root-caused our exact symptom class
+  (larpcity #433, #2835, #1682, discussion #3333: black/flickering objects,
+  texture shimmer "as if the sampled texel jumps", motion trails — NVIDIA
+  only): NVIDIA drivers (gens 20–50, drivers 566–621) return **stale
+  root-constant values for reads at rows the code names**, in pixel programs
+  of mesh-shader pipelines. Fix: on NVIDIA graphics stages every user-data row
+  reads as `row + USER_ZERO` (a host dword set to 0, root 0x10a) — a row the
+  driver cannot know at compile time, which it always reads correctly.
+  Ported: `shader.rs` USER_ZERO, `lower.rs` (HOST_NVIDIA, `user_zero_wanted` =
+  nvidia && stage != Cs, row add in `user_at`), `mod.rs` re-exports, `draw.rs`
+  root resolver returns 0 for USER_ZERO, `host.rs` vendor detect at device
+  create, `shader_cache.rs` vendor in the translation cache key, test arms in
+  buffer_tests/dispatch. Blob cache self-invalidates (blob name hashes the
+  translated code). 8 files, +71/−4. First start after update re-translates
+  once → run `precompile.cmd` before playing.
+- **v1.7 (`31671f0`) — S8 `LARP_NO_SHADOWS`** (see §3 S8). Field: open-world
+  13-16 → 23-26 fps; flicker/speckle remained ⇒ shadows were not the (only)
+  flicker source; maintainer's reflection hypothesis stands for the rest (S9).
 - **v1.6 (`d6e10e6`, 2026-12-09) — P0 lighting truth (S2-1 + S2-2).**
   Scope: exactly six files, `shaders/replace/{3592426e3e9142d8, aeb93e0888250bd3,
   36f04a4ed0ad1d9b, 3d121c93c7f9a057, b58eb3ca6ee46427, a74a0746279f960d}.compute.hlsl`
