@@ -427,6 +427,28 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   fps at 720p). Hypotheses and strike plan under **S12**; night-shift
   audits: code paths (input_buffers / mesh_vs attribute layout / sampler
   binding / texheap placed-count) + upstream Pascal visual-state recon.
+  **Recon verdict (agent, same night):** our state is NOT stock upstream's
+  Pascal limit (that is ~1,330 PSO refusals `0x80070057` → black world; our
+  world-open log has ZERO refusals, `created_without_blob=0`) and NOT the
+  known-good fork state either (cicicitroen/pascal-gtx10 and
+  cgz12345/larp-nomesh-patch users see TEXTURED Pascal worlds at 15-30 fps);
+  it matches the documented intermediate mesh-emulation stage: geometry
+  right, per-vertex attributes (UV/normal) lost or mis-semantic'd between
+  the compute mesh stage and the unpack VS. Published fix path: port
+  larp-nomesh-patch `fe96bba` + `263f263` (mesh vertex/primitive semantic
+  matching, integer attribute loading, native interpolation) + `6613dbe`
+  (no-barycentrics `Eval::Weights` flat-UV collapse) + xroneyaa `2baecb0`
+  (barycentrics copy corner 0); hunks live in `larp-shader/src/emit/lower.rs`
+  (no_barycentrics fallback, `Eval::Weights`, interp modes),
+  `emit/mesh_emu.rs` (`find_mesh_output` semantic match) and the caps
+  wiring. Cumulative patch archived at
+  `CNF-Larp\refs\larp-nomesh-compat-main.patch` (458 KB). Side findings:
+  #2062/`a086408` auto-lowers stream budget under 10 GiB (explicit
+  `stream_budget` dodges it); settings.ini (title's Series-S save) holds
+  `tex_lod_scale_*=0.25`, `imposter/tree_quality=low` — a zero-code A/B
+  cluster for the blurry half of the symptom; `frame_generation=2x`
+  (fsr) on Pascal is a smear suspect. The code-audit agent was cut by the
+  rig's shutdown; re-run or fold into the port strike in the morning.
 
 ## 3. Strike order
 
