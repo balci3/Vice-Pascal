@@ -516,6 +516,33 @@ pub(crate) fn skip_half_shadow_dsv(resource: This) -> bool {
     if !enabled || (crate::frame::current() & 1) == 0 {
         return false;
     }
+    square_shadow_dsv(resource)
+}
+
+/// `LARP_NO_SHADOWS=1` (S8): shadow-map rendering is bypassed whole. The raster
+/// cascade dispatches ([`SHADOW_RENDER_FAMILY`]) and every square depth-only
+/// shadow-map draw ([`skip_no_shadow_dsv`]) are dropped, while the title's own
+/// clears of those maps still run (`list.rs clear_dsv`), so every consumer
+/// reads a fully unshadowed map instead of stale or garbage content: flat
+/// GTA5-style lighting by design, and nothing left that could flicker.
+pub(crate) fn no_shadows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_NO_SHADOWS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        if on {
+            tracing::info!(
+                "shadow rendering bypassed (LARP_NO_SHADOWS=1): maps are cleared and never drawn; \
+                 lighting goes flat by design, shadow lift still applies at present"
+            );
+        }
+        on
+    })
+}
+
+/// The square depth-only shadow-map predicate, without any knob: width == height, at least 256.
+fn square_shadow_dsv(resource: This) -> bool {
     let Some(texture) = crate::resource::host_resource(resource) else {
         return false;
     };
@@ -523,6 +550,30 @@ pub(crate) fn skip_half_shadow_dsv(resource: This) -> bool {
     let desc = unsafe { texture.GetDesc() };
     desc.Width >= 256 && desc.Width == desc.Height as u64
 }
+
+/// Under [`no_shadows`], skip a shadow-map draw on every frame (the half-rate
+/// knob skips odd frames only).
+pub(crate) fn skip_no_shadow_dsv(resource: This) -> bool {
+    no_shadows() && square_shadow_dsv(resource)
+}
+
+/// The raster shadow-cascade render programs (S8), dropped under [`no_shadows`].
+/// `CS_ShadowUnifiedClearRaster` (0x0c028454b58543f0) and the density-shadow mip
+/// chain are deliberately NOT listed: clears and mips keep running so the maps
+/// and their mips read unshadowed, not stale.
+const SHADOW_RENDER_FAMILY: &[&str] = &[
+    "d7db57731ada919b", // CS_ShadowRenderTiledCascadesAlphaPPPC
+    "ab5455fc6abb804f", // CS_ShadowRenderTiledCascadesAlpha
+    "191ecaed66eea3b1", // CS_ShadowRenderTiledCascades (the replaced one)
+    "31d703207b51549a", // CS_ShadowRenderTiledMiscAlpha
+    "56f3bf2d9388e5a7", // CS_ShadowRenderTiledMiscCBPPPC
+    "804b342cb4b9d1e9", // CS_ShadowRenderTiledMiscCB
+    "abd7a22106898c66", // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    "1d44a723bdebbf27", // CS_ShadowRenderTiledMiscHairAlpha
+    "b4b0427232707598", // CS_ShadowRenderTiledMiscHairPPPC
+    "466ec41d3f9d24c0", // CS_ShadowRenderTiledMiscPPPC
+    "65de113e23fa4fdd", // CS_ShadowRenderTiledMisc
+];
 
 const FIXED_TOPOLOGY: u8 = 1 << 0;
 const FIXED_VIEWPORTS: u8 = 1 << 1;
@@ -4164,6 +4215,14 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        // S8: under LARP_NO_SHADOWS the raster cascade render programs never run;
+        // their maps are cleared by the title and stay unshadowed.
+        if no_shadows()
+            && p.stages.iter().any(|s| SHADOW_RENDER_FAMILY.contains(&s.shader.hash.as_str()))
+        {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -5086,7 +5145,7 @@ impl State {
     /// (flushed behind 1 batch barrier).
     fn run_mesh_emul(&mut self, list: &HostList, p: &HostPipeline, run: MeshEmulRun<'_>) -> bool {
         if self.target_views.is_empty()
-            && self.depth_view.is_some_and(|d| skip_half_shadow_dsv(d.resource))
+            && self.depth_view.is_some_and(|d| skip_half_shadow_dsv(d.resource) || skip_no_shadow_dsv(d.resource))
         {
             return true;
         }
@@ -5262,7 +5321,7 @@ impl State {
             return;
         }
         if self.target_views.is_empty()
-            && self.depth_view.is_some_and(|d| skip_half_shadow_dsv(d.resource))
+            && self.depth_view.is_some_and(|d| skip_half_shadow_dsv(d.resource) || skip_no_shadow_dsv(d.resource))
         {
             return;
         }
@@ -6674,7 +6733,7 @@ impl State {
             return;
         }
         if self.target_views.is_empty()
-            && self.depth_view.is_some_and(|d| skip_half_shadow_dsv(d.resource))
+            && self.depth_view.is_some_and(|d| skip_half_shadow_dsv(d.resource) || skip_no_shadow_dsv(d.resource))
         {
             return;
         }
@@ -6976,7 +7035,7 @@ impl State {
             return;
         }
         if self.target_views.is_empty()
-            && self.depth_view.is_some_and(|d| skip_half_shadow_dsv(d.resource))
+            && self.depth_view.is_some_and(|d| skip_half_shadow_dsv(d.resource) || skip_no_shadow_dsv(d.resource))
         {
             return;
         }
