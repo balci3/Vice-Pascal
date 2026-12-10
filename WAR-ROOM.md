@@ -486,6 +486,46 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   the v2.2 scope turnover. Morning checklist lives beside the launchers:
   `CNF-Larp\SABAH-PROTOKOLU.md` (precompile first, series-s run, verdict
   tree, rollback path).**
+- **E32 — morning field runs (2026-12-10, ~10:16-14:00 TR): v2.2 field-
+  verified then REVERTED; v2.3 packaged.** Precompile first, as the protocol
+  demanded: 103,163 pipelines in 1557 s, 75,658 compiled (scope turnover, as
+  predicted). In the field v2.2's heap line landed exactly
+  (`title slots past 901694 read a null slot count=1245184 end=901694`),
+  zero ERRORs, zero dropped draws, regions never exhausted; yet the
+  prologue/mission cinematics rendered BLACK (HUD + subtitles over black)
+  where v2.1 at the same beat renders washed but visible (bisect via new
+  `series-s-v21.cmd`, launch.ps1 gained `-Exe`). A later beat renders black
+  on v2.1 too ("Oh fuck! You gotta let me out") → the black is BEAT-
+  DEPENDENT on both builds (cinematic assets whose views sit past title_end
+  read null), and v2.2 additionally blacked beats v2.1 renders: mechanism
+  open (stage region, layout math, fallbacks audited clean; no warn fired),
+  queued as S12-5 instrumented diag run before any re-land of the
+  quartering. **v2.3 = revert `2a9b9c1` + release build `AA164ED1…`
+  (EXE_MATCH; hash differs from v21's `A29800E3…` = build nondeterminism,
+  code identical): limits back to 606,782/999,999 ⇒ v2.1's blob scope is
+  valid ⇒ NO precompile for v2.3.** v22 exe and its scope stay on disk
+  (standing order).
+- **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
+  (options.ini) lowered the pool budget 3977→2000 MB with category budgets
+  following, but the title's view-heap reservation stayed
+  `count=1245184` → the heap demand is a title-side constant, not
+  budget-derived; options.ini back to `default`. The 1.245M reservation
+  against D3D12's 1M shader-visible cap is structural: no region sizing can
+  fit it (even zero regions leave it 245k short).
+- **Strikes, post-mortem update:** **S13** = cinematic-beat black (assets
+  past title_end; present on every capped-host build; shrinks as title_end
+  rises). **S12-4 (new primary)** = the architectural fix: give the title
+  its full heap on a 1M-cap host — two shader-visible view heaps with index
+  rebasing in translated shaders, or title-heap compaction. Note the
+  existing hook: `shader_replace.rs:225,365-384` selects `heap-2097152/`
+  wide variants when `view_heap_limit == (1<<21)-1`, but the probe
+  `fits(UNCAPPED_VIEWS)` (a single 2M shader-visible heap) can never pass on
+  D3D12 (spec cap) → the wide path is dead code on every PC host today;
+  S12-4 starts by reading whether it was meant as a two-heap rebase.
+  **S12-5** = instrumented v2.2 diag run at a black beat (shows::heap
+  bounds, nullview reasons, DEVICE_WRITES high-water) to kill the v2.2
+  black mystery. v2.3 is the packaged baseline meanwhile: visible world,
+  untextured (S12 open), no precompile needed.
 
 ## 3. Strike order
 
