@@ -883,6 +883,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         slot_views: Vec::new(),
         mesh_emul_vs: Vec::new(),
         mesh_vertex_stride: 0,
+        mesh_emul: None,
     };
     for p in &native.layout {
         match p.root {

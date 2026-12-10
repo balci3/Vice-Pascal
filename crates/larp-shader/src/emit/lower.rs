@@ -78,6 +78,10 @@ pub(crate) struct Lowered {
     /// Mesh emulation pass-through VS DXIL and vertex stride in bytes.
     pub mesh_emul_vs: Vec<u8>,
     pub mesh_vertex_stride: u32,
+    /// The semantic mesh-emulation metadata (the group slice's layout and the
+    /// mesh's named outputs); the unpack VS is built from it and the pixel
+    /// shader's inputs when the pipeline is made.
+    pub mesh_emul: Option<super::mesh_vs::MeshEmuInfo>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -258,6 +262,19 @@ impl Readers {
 
 struct MeshEmulState {
     layout: super::mesh_vs::MeshVertexLayout,
+    /// Per-primitive record layout of the semantic scheme (`LARP_MESH_SEMANTIC`).
+    prim_layout: super::mesh_vs::MeshVertexLayout,
+    /// The semantic scheme: per-group slices of the ring ([index words |
+    /// vertex records | primitive records]) and a non-indexed draw the
+    /// unpack VS walks; legacy is the global vertex ring with the compacted
+    /// index buffer.
+    semantic: bool,
+    /// Dwords one group claims from the slice counter (the semantic scheme).
+    group_dwords: u32,
+    /// The vertex and primitive records a group's lanes write (the declared
+    /// maxima clamped to the thread count).
+    written_verts: u32,
+    written_prims: u32,
     base_vert_lds: u32,
     base_vertex: Option<V>,
     max_indices: Option<V>,
@@ -2723,10 +2740,24 @@ impl<'a> Lower<'a> {
             });
             if host_emulates_mesh() {
                 let layout = super::mesh_vs::MeshVertexLayout::from_outputs(&s.outputs);
+                let prim_layout = super::mesh_vs::MeshVertexLayout::from_outputs(&s.prims);
+                let written_verts = ms.max_vertices.min(ms.threads).max(1);
+                let written_prims = ms.max_primitives.min(ms.threads).max(1);
+                // One group's slice in dwords: the packed index words, the
+                // vertex records, the primitive records (the layout the
+                // unpack VS walks, `mesh_vs::MeshEmuInfo::group_bytes`).
+                let group_dwords = written_prims
+                    + written_verts * layout.total_dwords()
+                    + written_prims * prim_layout.total_dwords();
                 let base_vert_lds = s.lds_dwords;
                 s.lds_dwords += 1;
                 mesh_emul = Some(MeshEmulState {
                     layout,
+                    prim_layout,
+                    semantic: super::mesh_semantic(),
+                    group_dwords,
+                    written_verts,
+                    written_prims,
                     base_vert_lds,
                     base_vertex: None,
                     max_indices: None,
@@ -3647,17 +3678,56 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
-        let (mesh_emul_vs, mesh_vertex_stride) = if let Some(emul) = self.mesh_emul.take() {
-            let vs = super::mesh_vs::build(&self.s.outputs, &self.s.prims, &emul.layout)
-                .map_err(|_| unsupported(0, "mesh emulation pass-through vertex shader"))?;
-            let stride = emul.layout.stride_bytes();
-            self.s.mesh = None;
-            self.s.inputs.clear();
-            self.s.outputs.clear();
-            self.s.prims.clear();
-            (vs, stride)
+        let (mesh_emul_vs, mesh_vertex_stride, mesh_emul) = if let Some(emul) = self.mesh_emul.take() {
+            if emul.semantic {
+                // The semantic scheme caches no VS bytes: the metadata travels
+                // to the pipeline, which builds the unpack VS with the pixel
+                // shader's inputs (`mesh_vs::unpack_vertex_shader`).
+                if emul.layout.total_dwords() == 0 {
+                    return Err(unsupported(0, "a mesh shader without vertex outputs"));
+                }
+                let to_outputs = |sigs: &[SigElement], layout: &super::mesh_vs::MeshVertexLayout| {
+                    sigs.iter()
+                        .enumerate()
+                        .map(|(id, s)| super::mesh_vs::MeshOutput {
+                            name: s.name.clone(),
+                            index: s.index,
+                            kind: s.kind,
+                            comp: s.comp,
+                            interp: s.interp,
+                            row: s.row,
+                            col: s.col,
+                            cols: s.cols,
+                            dword_offset: layout.dword_of(id, 0),
+                        })
+                        .collect::<Vec<super::mesh_vs::MeshOutput>>()
+                };
+                let info = super::mesh_vs::MeshEmuInfo {
+                    threads: self.s.threads.map(|t| t[0]).unwrap_or(0),
+                    max_vertices: emul.written_verts,
+                    max_primitives: emul.written_prims,
+                    vertex_dwords: emul.layout.total_dwords(),
+                    prim_dwords: emul.prim_layout.total_dwords(),
+                    vertex_outputs: to_outputs(&self.s.outputs, &emul.layout),
+                    prim_outputs: to_outputs(&self.s.prims, &emul.prim_layout),
+                };
+                self.s.mesh = None;
+                self.s.inputs.clear();
+                self.s.outputs.clear();
+                self.s.prims.clear();
+                (Vec::new(), 0, Some(info))
+            } else {
+                let vs = super::mesh_vs::build(&self.s.outputs, &self.s.prims, &emul.layout)
+                    .map_err(|_| unsupported(0, "mesh emulation pass-through vertex shader"))?;
+                let stride = emul.layout.stride_bytes();
+                self.s.mesh = None;
+                self.s.inputs.clear();
+                self.s.outputs.clear();
+                self.s.prims.clear();
+                (vs, stride, None)
+            }
         } else {
-            (Vec::new(), 0)
+            (Vec::new(), 0, None)
         };
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
@@ -3686,6 +3756,7 @@ impl<'a> Lower<'a> {
             samplers: self.samplers,
             mesh_emul_vs,
             mesh_vertex_stride,
+            mesh_emul,
         })
     }
 
@@ -6203,19 +6274,29 @@ impl<'a> Lower<'a> {
             return Err("a mesh shader beyond the host's limits");
         }
         if let Some(base_vert_lds) = self.mesh_emul.as_ref().map(|e| e.base_vert_lds) {
-            let written_verts = mesh.max_vertices.min(threads).max(1);
+            let (semantic, group_dwords, written_verts, written_prims) = self
+                .mesh_emul
+                .as_ref()
+                .map(|e| (e.semantic, e.group_dwords, e.written_verts, e.written_prims))
+                .expect("checked");
             let max_verts = self.host_word(
                 RootType::Other(super::shader::USER_MESH_MAX_VERTS),
                 0,
                 0,
             );
-            let max_indices = self.host_word(
-                RootType::Other(super::shader::USER_MESH_MAX_INDICES),
-                0,
-                0,
-            );
+            // The legacy scheme compacts indices into an index buffer, which
+            // the host caps; the semantic one has no index buffer (the draw is
+            // non-indexed over the groups' own slices).
+            let max_indices = (!semantic).then(|| {
+                self.host_word(
+                    RootType::Other(super::shader::USER_MESH_MAX_INDICES),
+                    0,
+                    0,
+                )
+            });
             let verts_h = self.s.root_uav_handle(super::shader::SLOT_MESH_VERTS);
-            let indices_h = self.s.root_uav_handle(super::shader::SLOT_MESH_INDICES);
+            let indices_h = (!semantic)
+                .then(|| self.s.root_uav_handle(super::shader::SLOT_MESH_INDICES));
             let args_h = self.s.root_uav_handle(super::shader::SLOT_MESH_ARGS);
             let counters_h = self.s.root_uav_handle(super::shader::SLOT_MESH_COUNTERS);
             let flat = self.mesh_thread();
@@ -6226,7 +6307,13 @@ impl<'a> Lower<'a> {
                 let c = self.cur;
                 let iu = self.s.m.undef(self.s.t.i32);
                 let add_op = self.s.m.i32(0);
-                let count = self.s.m.i32(written_verts);
+                // Legacy claims the group's vertex slots; semantic claims the
+                // group's whole slice ([index words | vertex records |
+                // primitive records]), in dwords.
+                let count = self
+                    .s
+                    .m
+                    .i32(if semantic { group_dwords } else { written_verts });
                 let old_v = self.s.op(
                     c,
                     "atomicBinOp.i32",
@@ -6237,10 +6324,32 @@ impl<'a> Lower<'a> {
                 );
                 let end_v = self.s.m.bin(c, Bin::Add, old_v, count);
                 let no_wrap = self.s.m.cmp(c, pred::IUGE, end_v, old_v);
-                let in_cap = self.s.m.cmp(c, pred::IULE, end_v, max_verts);
+                // The semantic host word is the slice's capacity in groups.
+                let cap = if semantic {
+                    self.s.m.bin(c, Bin::Mul, max_verts, count)
+                } else {
+                    max_verts
+                };
+                let in_cap = self.s.m.cmp(c, pred::IULE, end_v, cap);
                 let fits = self.s.m.bin(c, Bin::And, no_wrap, in_cap);
                 let sentinel = self.s.m.i32(u32::MAX);
                 let chosen = self.s.m.select(c, fits, old_v, sentinel);
+                if semantic {
+                    // The draw is non-indexed: every claimed group adds its
+                    // 3 * written_prims vertices (the primitives the program
+                    // culls leave the unpack VS off-screen); a group the ring
+                    // refused adds none.
+                    let verts = self.s.m.i32(3 * written_prims);
+                    let add = self.s.m.select(c, fits, verts, zero);
+                    self.s.op(
+                        c,
+                        "atomicBinOp.i32",
+                        Attr::NoUnwind,
+                        self.s.t.i32,
+                        78,
+                        &[args_h, add_op, zero, iu, iu, add],
+                    );
+                }
                 let lds = self.s.lds();
                 let k = self.s.m.i32(base_vert_lds);
                 let ptr = self.s.m.element(c, lds, k);
@@ -6253,11 +6362,40 @@ impl<'a> Lower<'a> {
             let k = self.s.m.i32(base_vert_lds);
             let ptr = self.s.m.element(c2, lds, k);
             let base_v = self.s.m.load(c2, ptr);
+            if semantic {
+                // Every index word of the group starts culled (bit 31), also
+                // the ones no lane exports: a word the ring held before would
+                // otherwise draw whatever its indices named.
+                let sentinel = self.s.m.i32(u32::MAX);
+                let valid = self.s.m.cmp(c2, pred::NE, base_v, sentinel);
+                let wp = self.s.m.i32(written_prims);
+                let in_prims = self.s.m.cmp(c2, pred::IULT, flat, wp);
+                let both = self.s.m.bin(c2, Bin::And, valid, in_prims);
+                let pre_at = self.begin_guarded(Some(both));
+                let c3 = self.cur;
+                let iu = self.s.m.undef(self.s.t.i32);
+                let k2 = self.s.m.i32(2);
+                let base_bytes = self.s.m.bin(c3, Bin::Shl, base_v, k2);
+                let flat_sh = self.s.m.bin(c3, Bin::Shl, flat, k2);
+                let byte_off = self.s.m.bin(c3, Bin::Add, base_bytes, flat_sh);
+                let culled_word = self.s.m.i32(0x8000_0000);
+                let mask1 = self.s.m.i8(1);
+                let align4 = self.s.m.i32(4);
+                self.s.op(
+                    c3,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    self.s.t.void,
+                    140,
+                    &[verts_h, byte_off, iu, culled_word, iu, iu, iu, mask1, align4],
+                );
+                self.end_guarded(pre_at, &[]);
+            }
             let emul = self.mesh_emul.as_mut().expect("checked");
             emul.base_vertex = Some(base_v);
-            emul.max_indices = Some(max_indices);
+            emul.max_indices = max_indices;
             emul.verts_h = Some(verts_h);
-            emul.indices_h = Some(indices_h);
+            emul.indices_h = indices_h;
             emul.args_h = Some(args_h);
             return Ok(());
         }
@@ -14349,15 +14487,31 @@ impl<'a> Lower<'a> {
             (true, true) => ("storePrimitiveOutput", 172),
         };
         if mesh
-            && let Some((base_v, verts_h, stride_bytes)) = self.mesh_emul.as_ref().map(|e| {
+            && let Some((
+                semantic,
+                base_v,
+                verts_h,
+                stride_bytes,
+                written_verts,
+                written_prims,
+                vertex_dwords,
+                prim_dwords,
+            )) = self.mesh_emul.as_ref().map(|e| {
                 (
+                    e.semantic,
                     e.base_vertex.expect("mesh prologue sets base_vertex"),
                     e.verts_h.expect("mesh prologue sets verts_h"),
                     e.layout.stride_bytes(),
+                    e.written_verts,
+                    e.written_prims,
+                    e.layout.total_dwords(),
+                    e.prim_layout.total_dwords(),
                 )
             })
         {
-            if primitive {
+            if primitive && !semantic {
+                // The legacy scheme keeps no primitive records: the unpack VS
+                // zero-fills those outputs.
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
@@ -14366,9 +14520,30 @@ impl<'a> Lower<'a> {
             let valid_base = self.s.m.cmp(self.cur, pred::NE, base_v, sentinel);
             let emul_at = self.begin_guarded(Some(valid_base));
             let c = self.cur;
-            let v_idx = self.s.m.bin(c, Bin::Add, base_v, flat);
-            let stride = self.s.m.i32(stride_bytes);
-            let v_base = self.s.m.bin(c, Bin::Mul, v_idx, stride);
+            // The record's bytes: legacy, the lane's slot in the global vertex
+            // ring; semantic, the lane's vertex or primitive record inside the
+            // group's slice ([index words | vertex records | primitive records]).
+            let v_base = if semantic {
+                let k2 = self.s.m.i32(2);
+                let base_bytes = self.s.m.bin(c, Bin::Shl, base_v, k2);
+                let region = if primitive {
+                    written_prims * 4 + written_verts * vertex_dwords * 4
+                } else {
+                    written_prims * 4
+                };
+                let stride = self
+                    .s
+                    .m
+                    .i32(if primitive { prim_dwords * 4 } else { vertex_dwords * 4 });
+                let rel = self.s.m.bin(c, Bin::Mul, flat, stride);
+                let region_v = self.s.m.i32(region);
+                let at_region = self.s.m.bin(c, Bin::Add, base_bytes, region_v);
+                self.s.m.bin(c, Bin::Add, at_region, rel)
+            } else {
+                let v_idx = self.s.m.bin(c, Bin::Add, base_v, flat);
+                let stride = self.s.m.i32(stride_bytes);
+                self.s.m.bin(c, Bin::Mul, v_idx, stride)
+            };
             let iu = self.s.m.undef(self.s.t.i32);
             let align_4 = self.s.m.i32(4);
             let void = self.s.t.void;
@@ -14389,12 +14564,12 @@ impl<'a> Lower<'a> {
                 }
                 let el = &mut elements(self, primitive)[id];
                 el.usage |= 1 << col;
-                let dword = self
-                    .mesh_emul
-                    .as_ref()
-                    .expect("checked")
-                    .layout
-                    .dword_of(id, col);
+                let emul = self.mesh_emul.as_ref().expect("checked");
+                let dword = if primitive {
+                    emul.prim_layout.dword_of(id, col)
+                } else {
+                    emul.layout.dword_of(id, col)
+                };
                 prepared.push((dword, x));
             }
             for (base_dword, vals, count) in group_contiguous_dwords(prepared, iu) {
@@ -14515,15 +14690,20 @@ impl<'a> Lower<'a> {
             }
             *slot = i;
         }
-        if let Some((base_v, max_indices, indices_h, args_h)) =
-            self.mesh_emul.as_ref().map(|e| {
-                (
-                    e.base_vertex.expect("mesh prologue sets base_vertex"),
-                    e.max_indices.expect("mesh prologue sets max_indices"),
-                    e.indices_h.expect("mesh prologue sets indices_h"),
-                    e.args_h.expect("mesh prologue sets args_h"),
-                )
-            })
+        if let Some((semantic, base_v, verts_h, legacy)) = self.mesh_emul.as_ref().map(|e| {
+            (
+                e.semantic,
+                e.base_vertex.expect("mesh prologue sets base_vertex"),
+                e.verts_h.expect("mesh prologue sets verts_h"),
+                (!e.semantic).then(|| {
+                    (
+                        e.max_indices.expect("mesh prologue sets max_indices"),
+                        e.indices_h.expect("mesh prologue sets indices_h"),
+                        e.args_h.expect("mesh prologue sets args_h"),
+                    )
+                }),
+            )
+        })
         {
             let eq01 = self.s.m.cmp(c, pred::EQ, indices[0], indices[1]);
             let eq12 = self.s.m.cmp(c, pred::EQ, indices[1], indices[2]);
@@ -14531,6 +14711,39 @@ impl<'a> Lower<'a> {
             let deg012 = self.s.m.bin(c, Bin::Or, eq01, eq12);
             let deg = self.s.m.bin(c, Bin::Or, deg012, eq02);
             let culled = self.s.m.bin(c, Bin::Or, culled, deg);
+            if semantic {
+                // The console's packed word (3 corner fields of 10 bits) goes
+                // to the group's own slot; a live lane overwrites its pre-culled
+                // word. No index buffer and no compaction: the draw covers
+                // every primitive slot of the claimed groups, and the unpack
+                // VS sends the culled words off-screen.
+                let sentinel = self.s.m.i32(u32::MAX);
+                let valid = self.s.m.cmp(c, pred::NE, base_v, sentinel);
+                let on = self.s.m.bool(true);
+                let not_culled = self.s.m.bin(c, Bin::Xor, culled, on);
+                let live = self.s.m.bin(c, Bin::And, valid, not_culled);
+                let word_at = self.begin_guarded(Some(live));
+                let c_w = self.cur;
+                let k2 = self.s.m.i32(2);
+                let base_bytes = self.s.m.bin(c_w, Bin::Shl, base_v, k2);
+                let flat_shw = self.s.m.bin(c_w, Bin::Shl, flat, k2);
+                let byte_off = self.s.m.bin(c_w, Bin::Add, base_bytes, flat_shw);
+                let iu = self.s.m.undef(self.s.t.i32);
+                let mask1 = self.s.m.i8(1);
+                let align4 = self.s.m.i32(4);
+                self.s.op(
+                    c_w,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    self.s.t.void,
+                    140,
+                    &[verts_h, byte_off, iu, x, iu, iu, iu, mask1, align4],
+                );
+                self.end_guarded(word_at, &[]);
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
+            let (max_indices, indices_h, args_h) = legacy.expect("legacy handles");
             let sentinel = self.s.m.i32(u32::MAX);
             let no_verts = self.s.m.cmp(c, pred::EQ, base_v, sentinel);
             let culled = self.s.m.bin(c, Bin::Or, culled, no_verts);

@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
+use larp_shader::emit::{HostShader, MeshEmuInfo, MeshOutput, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -328,6 +328,41 @@ fn encode(s: &HostShader) -> Vec<u8> {
     word(&mut out, s.mesh_vertex_stride);
     word(&mut out, s.mesh_emul_vs.len() as u32);
     out.extend(&s.mesh_emul_vs);
+    match &s.mesh_emul {
+        None => word(&mut out, 0),
+        Some(m) => {
+            word(&mut out, 1);
+            for v in [
+                m.threads,
+                m.max_vertices,
+                m.max_primitives,
+                m.vertex_dwords,
+                m.prim_dwords,
+            ] {
+                word(&mut out, v);
+            }
+            for list in [&m.vertex_outputs, &m.prim_outputs] {
+                word(&mut out, list.len() as u32);
+                for o in list {
+                    let nb = o.name.as_bytes();
+                    word(&mut out, nb.len() as u32);
+                    out.extend(nb);
+                    for v in [
+                        o.index,
+                        u32::from(o.kind),
+                        u32::from(o.comp),
+                        u32::from(o.interp),
+                        o.row.unwrap_or(u32::MAX),
+                        u32::from(o.col),
+                        u32::from(o.cols),
+                        o.dword_offset,
+                    ] {
+                        word(&mut out, v);
+                    }
+                }
+            }
+        }
+    }
     out
 }
 
@@ -415,6 +450,57 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     }
     let mesh_vertex_stride = r.word()?;
     let mesh_emul_vs = r.list()?;
+    let mesh_emul = match r.word()? {
+        0 => None,
+        1 => {
+            let threads = r.word()?;
+            let max_vertices = r.word()?;
+            let max_primitives = r.word()?;
+            let vertex_dwords = r.word()?;
+            let prim_dwords = r.word()?;
+            let decode_outputs = |r: &mut Reader<'_>| -> Option<Vec<MeshOutput>> {
+                let n = r.word()? as usize;
+                let mut out = Vec::with_capacity(n.min(64));
+                for _ in 0..n {
+                    let name_len = r.word()? as usize;
+                    let name = std::str::from_utf8(r.take(name_len)?).ok()?.to_string();
+                    let index = r.word()?;
+                    let kind = u8::try_from(r.word()?).ok()?;
+                    let comp = u8::try_from(r.word()?).ok()?;
+                    let interp = u8::try_from(r.word()?).ok()?;
+                    let row_raw = r.word()?;
+                    let row = (row_raw != u32::MAX).then_some(row_raw);
+                    let col = u8::try_from(r.word()?).ok()?;
+                    let cols = u8::try_from(r.word()?).ok()?;
+                    let dword_offset = r.word()?;
+                    out.push(MeshOutput {
+                        name,
+                        index,
+                        kind,
+                        comp,
+                        interp,
+                        row,
+                        col,
+                        cols,
+                        dword_offset,
+                    });
+                }
+                Some(out)
+            };
+            let vertex_outputs = decode_outputs(&mut r)?;
+            let prim_outputs = decode_outputs(&mut r)?;
+            Some(MeshEmuInfo {
+                threads,
+                max_vertices,
+                max_primitives,
+                vertex_dwords,
+                prim_dwords,
+                vertex_outputs,
+                prim_outputs,
+            })
+        }
+        _ => return None,
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -432,6 +518,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         slot_views,
         mesh_emul_vs,
         mesh_vertex_stride,
+        mesh_emul,
     })
 }
 

@@ -593,6 +593,10 @@ struct DeferredMeshDraw {
     args: Vec<DeferredArg>,
     slice: crate::mesh_emul::MeshSlice,
     card_name: std::borrow::Cow<'static, str>,
+    /// The semantic scheme's group-slice size (`MeshEmulPipeline::group_bytes`):
+    /// nonzero draws non-indexed (the unpack VS walks the slice), zero replays
+    /// the legacy indexed draw over the compacted index buffer.
+    group_bytes: u32,
 }
 
 // SAFETY: D3D12 COM interfaces are free-threaded; `State` is synchronized by `List`'s mutex.
@@ -5066,6 +5070,13 @@ impl State {
             self.mesh_batch = batch;
             return;
         };
+        // The semantic scheme's non-indexed draw (`D3D12_DRAW_ARGUMENTS`,
+        // 16 bytes; the reset template's words 0/1 serve it unchanged).
+        let Some(inst_sig) = host_signature(0, 16) else {
+            batch.clear();
+            self.mesh_batch = batch;
+            return;
+        };
         if list.pass_state_left() {
             self.set_again(list);
         }
@@ -5117,18 +5128,29 @@ impl State {
                     }
                 }
             }
-            let ib_view = ring.index_buffer_view(&item.slice);
             // SAFETY: an open list; `ring` buffers live as long as the process.
             unsafe {
-                list.list.IASetIndexBuffer(Some(&ib_view));
-                list.list.ExecuteIndirect(
-                    &draw_sig,
-                    1,
-                    ring.args_uav(),
-                    item.slice.args_offset,
-                    None,
-                    0,
-                );
+                if item.group_bytes != 0 {
+                    list.list.ExecuteIndirect(
+                        &inst_sig,
+                        1,
+                        ring.args_uav(),
+                        item.slice.args_offset,
+                        None,
+                        0,
+                    );
+                } else {
+                    let ib_view = ring.index_buffer_view(&item.slice);
+                    list.list.IASetIndexBuffer(Some(&ib_view));
+                    list.list.ExecuteIndirect(
+                        &draw_sig,
+                        1,
+                        ring.args_uav(),
+                        item.slice.args_offset,
+                        None,
+                        0,
+                    );
+                }
             }
         }
         if self.topology_set && need_topology {
@@ -5163,13 +5185,20 @@ impl State {
                 if !self.mesh_batch.is_empty() && self.host_heaps != self.heaps {
                     self.flush_mesh_batch(list);
                 }
-                let slice = ring.alloc_direct(
-                    &mut self.mesh_cursor,
-                    x,
-                    emul.max_vertices,
-                    emul.max_primitives,
-                    emul.vertex_stride,
-                );
+                // The semantic scheme sizes the slice by whole group records
+                // (its index region stays idle; the allocator reserves the
+                // minimum slack there).
+                let slice = if emul.group_bytes != 0 {
+                    ring.alloc_direct(&mut self.mesh_cursor, x, 1, 1, emul.group_bytes)
+                } else {
+                    ring.alloc_direct(
+                        &mut self.mesh_cursor,
+                        x,
+                        emul.max_vertices,
+                        emul.max_primitives,
+                        emul.vertex_stride,
+                    )
+                };
                 if !self.mesh_epoch_ready || slice.wrapped {
                     self.flush_mesh_batch(list);
                     ring.record_epoch_reset(list);
@@ -5217,6 +5246,7 @@ impl State {
                     args,
                     slice,
                     card_name: crate::cardzones::pipeline(p),
+                    group_bytes: emul.group_bytes,
                 });
 
                 let ps_stores = p.stages.iter().any(|s| {
@@ -5238,13 +5268,17 @@ impl State {
                 // fit); an oversized request clamps to the ring and wraps,
                 // isolating as the full-ring slice it then is.
                 let groups = crate::mesh_emul::indirect_groups().saturating_mul(max.max(1));
-                let slice = ring.alloc_direct(
-                    &mut self.mesh_cursor,
-                    groups,
-                    emul.max_vertices,
-                    emul.max_primitives,
-                    emul.vertex_stride,
-                );
+                let slice = if emul.group_bytes != 0 {
+                    ring.alloc_direct(&mut self.mesh_cursor, groups, 1, 1, emul.group_bytes)
+                } else {
+                    ring.alloc_direct(
+                        &mut self.mesh_cursor,
+                        groups,
+                        emul.max_vertices,
+                        emul.max_primitives,
+                        emul.vertex_stride,
+                    )
+                };
                 if !self.mesh_epoch_ready || slice.wrapped {
                     self.flush_mesh_batch(list);
                     ring.record_epoch_reset(list);
@@ -5305,6 +5339,7 @@ impl State {
                     args,
                     slice,
                     card_name: crate::cardzones::pipeline(p),
+                    group_bytes: emul.group_bytes,
                 });
 
                 let ps_stores = p.stages.iter().any(|s| {

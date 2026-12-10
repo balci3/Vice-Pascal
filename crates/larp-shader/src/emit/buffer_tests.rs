@@ -283,6 +283,7 @@ mod gpu {
             slot_views: l.slot_views,
             mesh_emul_vs: l.mesh_emul_vs,
             mesh_vertex_stride: l.mesh_vertex_stride,
+            mesh_emul: l.mesh_emul,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();

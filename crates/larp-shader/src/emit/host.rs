@@ -592,5 +592,6 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         slot_views: Vec::new(),
         mesh_emul_vs: Vec::new(),
         mesh_vertex_stride: 0,
+        mesh_emul: None,
     }
 }

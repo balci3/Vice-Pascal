@@ -128,6 +128,7 @@ pub use lower::{
     host_emulates_mesh, host_nvidia, host_supports_barycentrics, host_uses_wave32,
     set_host_barycentrics, set_host_emulates_mesh, set_host_max_wave, set_host_nvidia,
 };
+pub use mesh_vs::{MeshEmuInfo, MeshOutput, unpack_vertex_shader};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE,
@@ -340,6 +341,11 @@ pub struct HostShader {
     /// vertex shader DXIL reading from `t<SLOT_MESH_VERTS>`, and vertex stride in bytes.
     pub mesh_emul_vs: Vec<u8>,
     pub mesh_vertex_stride: u32,
+    /// For emulated mesh shaders under `LARP_MESH_SEMANTIC` (`mesh_semantic()`):
+    /// the group slice's layout and the mesh's named outputs, from which the
+    /// unpack vertex shader is built at pipeline creation, matched to the
+    /// pixel shader's inputs (`mesh_vs::unpack_vertex_shader`).
+    pub mesh_emul: Option<MeshEmuInfo>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -442,6 +448,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         lds_meetings: [0; 2],
         mesh_emul_vs: Vec::new(),
         mesh_vertex_stride: 0,
+        mesh_emul: None,
     })
 }
 
@@ -1077,6 +1084,7 @@ fn emit_program(
         slot_views: l.slot_views,
         mesh_emul_vs: l.mesh_emul_vs,
         mesh_vertex_stride: l.mesh_vertex_stride,
+        mesh_emul: l.mesh_emul,
     };
     Ok((shader, wave_size))
 }

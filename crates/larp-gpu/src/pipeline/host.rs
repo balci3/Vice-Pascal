@@ -514,6 +514,11 @@ pub(crate) struct MeshEmulPipeline {
     pub(crate) draw_verts_param: u32,
     pub(crate) max_vertices: u32,
     pub(crate) max_primitives: u32,
+    /// Nonzero under the semantic scheme (`LARP_MESH_SEMANTIC`): the bytes of
+    /// one group's slice of the ring ([index words | vertex records | primitive
+    /// records]); the draw is then non-indexed and the unpack VS walks the
+    /// slice. Zero replays the legacy indexed scheme.
+    pub(crate) group_bytes: u32,
 }
 
 /// Shared lowered compute pipelines for emulated mesh shaders, keyed by `ms.hash`.
@@ -1199,7 +1204,10 @@ fn build_mesh_emul_pipeline(
     has_quad_stage: bool,
 ) -> Option<HostPipeline> {
     let ms_t = ms.translated()?;
-    if ms_t.host.mesh_emul_vs.is_empty() || ms_t.host.mesh_vertex_stride == 0 {
+    let emu_meta = ms_t.host.mesh_emul.clone();
+    if emu_meta.is_none()
+        && (ms_t.host.mesh_emul_vs.is_empty() || ms_t.host.mesh_vertex_stride == 0)
+    {
         return refuse("mesh shader lacks compute emulation pass-through VS", shaders);
     }
 
@@ -1240,6 +1248,25 @@ fn build_mesh_emul_pipeline(
     } else {
         &[]
     };
+    // The semantic scheme builds the unpack VS here, matched to the pixel
+    // shader's input signature by semantic name (`mesh_vs::find_mesh_output`,
+    // its interpolation modes from the PS's own `PSV0`); the legacy scheme
+    // replays the pass-through VS the translation made.
+    let vs_bytes = match &emu_meta {
+        Some(meta) => {
+            match larp_shader::emit::unpack_vertex_shader(
+                meta,
+                (!ps_bytes.is_empty()).then_some(ps_bytes),
+            ) {
+                Ok(vs) => vs,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host mesh-emul unpack vertex shader: refused");
+                    return None;
+                }
+            }
+        }
+        None => ms_t.host.mesh_emul_vs.clone(),
+    };
     let (draw_root, draw_root_blob) = match root_signature(&host.device, &draw_params, &draw_samplers, false) {
         Ok(r) => r,
         Err(e) => {
@@ -1248,8 +1275,8 @@ fn build_mesh_emul_pipeline(
         }
     };
     let vs_code = D3D12_SHADER_BYTECODE {
-        pShaderBytecode: ms_t.host.mesh_emul_vs.as_ptr().cast(),
-        BytecodeLength: ms_t.host.mesh_emul_vs.len(),
+        pShaderBytecode: vs_bytes.as_ptr().cast(),
+        BytecodeLength: vs_bytes.len(),
     };
     let ps_code = if ps_bytes.is_empty() {
         D3D12_SHADER_BYTECODE::default()
@@ -1287,7 +1314,7 @@ fn build_mesh_emul_pipeline(
     let draw_name = super::blobs::name(
         "mesh-emul-draw",
         &draw_root_blob,
-        &[&ms_t.host.mesh_emul_vs, ps_bytes],
+        &[&vs_bytes[..], ps_bytes],
         &state,
     );
     let draw_made = if depth_bounds {
@@ -1302,7 +1329,7 @@ fn build_mesh_emul_pipeline(
         Ok(pso) => pso,
         Err(_) if super::blobs::passed_over() => return None,
         Err(e) => {
-            let sfi0 = stages_sfi0(&[("vs", &ms_t.host.mesh_emul_vs), ("ps", ps_bytes)]);
+            let sfi0 = stages_sfi0(&[("vs", &vs_bytes[..]), ("ps", ps_bytes)]);
             tracing::warn!(error = %e, ?shaders, sfi0 = %sfi0, "host mesh-emul draw pipeline: refused");
             host.log_messages();
             return None;
@@ -1326,6 +1353,7 @@ fn build_mesh_emul_pipeline(
             draw_verts_param,
             max_vertices: DEFAULT_MAX_VERTICES,
             max_primitives: DEFAULT_MAX_PRIMITIVES,
+            group_bytes: emu_meta.as_ref().map_or(0, |m| m.group_bytes()),
         })),
         pso: draw_pso,
         root: draw_root,
