@@ -486,8 +486,37 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   the v2.2 scope turnover. Morning checklist lives beside the launchers:
   `CNF-Larp\SABAH-PROTOKOLU.md` (precompile first, series-s run, verdict
   tree, rollback path).**
-- **E32 — morning field runs (2026-12-10, ~10:16-14:00 TR): v2.2 field-
-  verified then REVERTED; v2.3 packaged.** Precompile first, as the protocol
+- **E35 — two-agent consensus (2026-12-10, ~16:30 TR): S12's primary root
+  cause is shader-side interpolation/attribute loss, NOT view-heap
+  truncation.** Agent 1 (full-chain audit): barycentrics=false degrade
+  LIKELY primary — `lower.rs:3959-3961` SV_Barycentrics constant 1/3,
+  `12607-12611` Eval::Weights p0-only, per-vertex fetch off → per-primitive
+  constant UV/color = flat gradients, solid silhouettes, smooth heads;
+  menus (classic VS/PS) untouched; invisible to any CPU-side census.
+  Truncation DOWNGRADED: neither field log carries "a title slot past its
+  end, not made" → device writes and table reads stay under 606,782; and a
+  null SRV reads (0,0,0,0) → the world would be BLACK, not flat-colored.
+  Second candidate: streamed mips held at coarse levels (washed look;
+  `texevents.rs:1628-1651`, `texlevels.rs:43-56`). Agent 2 (fix path): same
+  signature matched to mesh-emul attribute loss (`lower.rs:14292-94` drops
+  per-primitive exports; `mesh_vs.rs:97-108` zero-fills prims, `84-95`
+  guesses interps; no semantic matching) plus the barycentrics collapse;
+  plan S0 diag run → S1 barycentrics port (~40 lines; patch hunks 2baecb0
+  corner-0 + 6613dbe native-interp) + S2 semantic matching (patch
+  `find_mesh_output` + prim-ring, `OutputSource::Prim`) bundled under env
+  toggles with ONE precompile; S3 view-heap compaction only if S0 shows
+  truncation active (vkd3d-proton Forza PR #3033: the 1M cap is universal,
+  two-heap rebase impossible → remap/LRU compaction is the only
+  architectural path). **v2.2 beat-black explained and closed (S12-5):**
+  32 indirect executions dropped per frame at the cutscene moment
+  (`draw.rs:7140-7147` silent drop) after the quartered SINGLES/STAGED
+  starved list resources; HUD/subtitles survive as direct draws. Decisive
+  field test: diagnostics build (default filter `info,larp=debug`) world
+  run, grep `placed texture views draws read as null`, `texture views
+  stages bound lacking levels`, `title slots device calls wrote` — both
+  censuses ~0 with highest < 606782 ⇒ interpolation collapse confirmed.
+  Strikes re-ordered: S12-2 promoted to primary (S12-2a barycentrics port,
+  S12-2b semantic matching), S12-4 conditional on S0, S12-5 closed. Precompile first, as the protocol
   demanded: 103,163 pipelines in 1557 s, 75,658 compiled (scope turnover, as
   predicted). In the field v2.2's heap line landed exactly
   (`title slots past 901694 read a null slot count=1245184 end=901694`),
