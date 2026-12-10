@@ -532,8 +532,8 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   world under a build labelled **"Larp (shader heap) 2026.12.10
   09.37.51"** — field proof the heap-addressing side can alone restore
   textures (silent bindless clamp past title_end stays invisible to the
-  CPU census: an S0 design gap, noted); user-supplied cross-ref number
-  **619654** (build/message id) pending match. Backlog: HDD streaming and
+  CPU census: an S0 design gap, noted); the "619654" cross-ref was an
+  accidental paste, withdrawn. Backlog: HDD streaming and
   1050Ti-8GB asks = S15 candidates after textures. S2 (semantic matching,
   option A: non-indexed ExecuteIndirect + primitive ring) in flight from
   the port agent; package + single precompile after its commit.
