@@ -590,7 +590,24 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   pre-cull over max_primitives, args 3*max_primitives), toggle
   LARP_MESH_MULTIPASS default ON + shader_cache hash bit; draft hunks in
   flight from the port agent. USER PRIORITY (Ozan, same night): characters
-  and world objects flawless first; vp-launcher polish deferred. Precompile first, as the protocol
+  and world objects flawless first; vp-launcher polish deferred.
+- **E40 — STANDING ORDER REVOKED BY USER + cache purged (2026-12-10 ~22:00 TR).**
+  Ozan: "eski cache sil knk pc yer açılsın" — the 03:20 never-delete order is
+  revoked by its owner for disk space. Consequence accepted and logged: the
+  v17-v22 rollback pair loses its precompiled scopes; those exes will
+  re-translate on demand (~25 min first launch) instead of rolling back
+  instantly. `cache\pipelines\*` removed (all scopes, including the stale
+  entries that served v2.4 translations under v2.5/v2.5.1 — the cache
+  paradox dies with them: the next precompile translates everything anew
+  with multi-pass ON). `series-s.cmd` reverted to the default cache path.
+  Cache forensics note for the ledger: `larp-pipeline::cache::CacheKey` =
+  blake3(converter.id + version + input[build|wave32|diag|rules|container]);
+  the observed all-hit precompiles under changed builds remain unexplained
+  by that formula (suspect: the precompile progress counters and the
+  blobs-windows scope dir belong to the pipeline-blob layer, while shader
+  translations live in content-addressed hex dirs that were never
+  mtime-checked); with the purge the question is moot for the field.
+  Next: full fresh precompile, then the S17 field verdict run. Precompile first, as the protocol
   demanded: 103,163 pipelines in 1557 s, 75,658 compiled (scope turnover, as
   predicted). In the field v2.2's heap line landed exactly
   (`title slots past 901694 read a null slot count=1245184 end=901694`),
