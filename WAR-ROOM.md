@@ -781,6 +781,25 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   case emulates mesh; #433's benefit was for native mesh-shader pixel
   programs we do not have). Confirm with the v1.9 run (pixel-only): if v1.9
   is ALSO body-less, the gate is the fix; then rebuild v2.7 and field-test.
+- **E49 — v2.7-legacy FALSIFIES the two-killer model; body-killer #2 is a
+  refactor, not a toggle (2026-12-11 ~02:00 TR).** `series-s-v27legacy.cmd`
+  (v2.7 + #433 off + LARP_NOMESH_INTERP=0 + LARP_MESH_SEMANTIC=0) at the
+  officers opening beat: **only hair + trees, no bodies** (owner's words).
+  So disabling #433 AND both S1/S2 does NOT reproduce v1.7 ⇒ a THIRD,
+  toggle-independent body-killer lives in the v1.7→v2.7 code that the
+  toggles do not gate: the suspects are **v2.1's draw.rs dispatch-drop**
+  (ca7c83f, "dispatch drops while its pipeline is made") and **v2.4's
+  draw.rs/pipeline-host refactor** (19421d8: dual dispatch + unpack-VS
+  built at pipeline creation — present even with LARP_MESH_SEMANTIC=0, so
+  the legacy indexed path was refactored too). v2.0 (pacing), v2.5
+  (multipass, off when semantic off), v2.6 (retain removed) and v2.7
+  (#433 off) are exonerated by construction. DECISION: stop blind bisect
+  for tonight; the only proven-good playable builds are **v1.7 / v1.3**
+  (bodies + textures, field-verified) — hand those to the owner. Tomorrow:
+  instrument an OBJECTIVE oracle (log per-program mesh-emul export/drop
+  counts, or a DRED frame capture) so the body-killer is found by numbers,
+  not screenshots (the agent cannot view images; the water/sunset beat is
+  an S18 washed beat and was a bad oracle all night).
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
