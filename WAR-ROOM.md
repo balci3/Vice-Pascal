@@ -536,7 +536,20 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   **619654** (build/message id) pending match. Backlog: HDD streaming and
   1050Ti-8GB asks = S15 candidates after textures. S2 (semantic matching,
   option A: non-indexed ExecuteIndirect + primitive ring) in flight from
-  the port agent; package + single precompile after its commit. Precompile first, as the protocol
+  the port agent; package + single precompile after its commit.
+- **E37 — LOStSOPHIA field feedback (2026-12-10 ~19:50 TR): "everything
+  flawless with the series-s-open until the crash on the first Cal mission,
+  NVIDIA driver hung".** `series-s-open.cmd` in our package is the open-world
+  perf preset (LARP_LEAVE_OUT foliage-off 34 mesh programs, half shadow,
+  texture 1 level down, FG 2x, PRELOAD_THREADS=2), not an open-world jump —
+  so their textured run used this preset on an as-yet-unidentified build
+  (619654 cross-ref open). Their crash = the known in-field family: in-game
+  pipeline-compile spike (TDR; the very reason PRELOAD_THREADS=2 exists) or
+  the tile-mapping cross-queue race (debug-layer id=1047, `sparse.rs`
+  update / `host.tiles_send` waits compute but not copy flights) — first
+  field sighting; promoted to a logged strike candidate (S16) pending their
+  crash log/offset. Note for verification runs: texture verdicts on
+  `series-s.cmd` (foliage present), perf runs on `series-s-open.cmd`. Precompile first, as the protocol
   demanded: 103,163 pipelines in 1557 s, 75,658 compiled (scope turnover, as
   predicted). In the field v2.2's heap line landed exactly
   (`title slots past 901694 read a null slot count=1245184 end=901694`),
