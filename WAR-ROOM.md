@@ -742,6 +742,26 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   rule environment in/out; then a clean-worktree S1-only build (the 20:01
   v24s1 exe may have carried partial S2 WIP, invalidating it as a clean
   S1 probe). v1.3 remains the playable fallback meanwhile.
+- **E47 — bisect lands on the v1.4..v1.8 window; #433 (v1.8) prime suspect
+  (2026-12-11 ~00:45 TR).** Owner ran the rollback exes side by side on ONE
+  session/environment: **v1.3 = bodies present** (officers by the car, full
+  textured), **v1.8 = bodies absent** (floating hair blob over water — the
+  exact symptom v1.9's message describes for #433's all-graphics-stages
+  form), **v2.1 = bodies absent**. So the model regression entered in
+  `v1.3..v1.8`, NOT today's S1/S2 — my whole S19 push was the wrong window
+  (the "v2.1 had models last night" anchor was the moving baseline, now
+  discarded). Window commits: v1.4 (NaN guard + LARP_SHADER_LOOP_LIMIT
+  live), v1.5 (size-aware kept-texture trim), v1.6 (ambient 0.35f + elem2
+  mask), v1.7 (LARP_NO_SHADOWS, toggle OFF by default), v1.8 (#433
+  USER_ZERO). #433 adds a host-zero dword to every user-data ROW read on
+  NVIDIA graphics stages (defeats driver stale-cache); v1.9 narrowed it to
+  pixel-only, yet v2.1 (has v1.9) is still body-less ⇒ either the
+  pixel-stage +zero still breaks the mesh-emul body PS, or a later commit
+  re-broke it. Two decisive runs bracket it: **v1.7** (pre-#433; bodies
+  present ⇒ #433 is the sole culprit in the window; absent ⇒ the GI/ambient
+  v1.4-1.6 changes are) and **v1.9** (pixel-only #433; bodies present ⇒
+  v1.9 fixed it and v2.0/v2.1 re-broke it; absent ⇒ #433 itself is guilty
+  even narrowed). Exes ready: larp-v17, larp-v18, larp-v19, larp-v21.
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
