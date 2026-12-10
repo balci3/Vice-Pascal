@@ -2525,9 +2525,18 @@ impl<'a> Lower<'a> {
         }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
-        if s.pixel && avoids_barycentrics() {
-            s.inputs.retain(|e| e.kind != 28);
-        }
+        // S19 (E43): the ported patch's SV_Barycentrics retain is REVERTED.
+        // Dropping kind-28 elements shifts the POSITION of every later input
+        // in `s.inputs`, while the mesh-emul export plans keep the pre-retain
+        // order (legacy: row/col guessed from the console signature; semantic:
+        // ring slots written by the CS). Programs whose console signature
+        // carries barycentrics (character bodies: pull-model interpolation)
+        // then read misaligned attributes and vanish, while barycentric-free
+        // programs (world surfaces, hair cards) stay aligned — exactly the
+        // field pattern (floating heads over a textured world). v1.3/v2.1
+        // never retained and drew bodies; the fold path and the native-interp
+        // path never READ kind-28 elements, so declaring them unread is
+        // harmless on this host (v2.1 proved it).
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
         if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
