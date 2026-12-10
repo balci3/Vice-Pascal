@@ -650,6 +650,27 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   (LARP_MESH_SEMANTIC=0 / LARP_NOMESH_INTERP=0). v24s1's blob scope is
   empty post-purge → expect ONE on-the-fly queue screen (~1-2 min),
   same as v1.3's first launch; do not close it.
+- **E42 — nointerp verdict: S1 off STILL missing on the semantic path; the
+  two-bug picture (2026-12-10 ~23:55 TR).** `series-s-nointerp.cmd`
+  (v2.5.1 + LARP_NOMESH_INTERP=0, S2+multipass ON): boot queue 78,330 =
+  a fresh toggle scope (the toggle DID turn), drained ~4.5 min; 0 ERROR,
+  0 WARN beyond the known heap/null lines; the coffee-shop sunset beat
+  still shows the floating-head silhouette (1449 draws/frame, 241 ms
+  spike at cutscene entry). Combined matrix: v2.1 legacy/S1-off =
+  PRESENT; v24s1 legacy/S1-on = MISSING ⇒ S1 breaks the legacy path;
+  nointerp semantic/S1-off = MISSING and v2.4+ semantic/S1-on = MISSING
+  ⇒ the semantic path drops bodies independently of S1 (S17's multipass
+  did NOT close it). Two separate bugs, not one. Next control run
+  `series-s-legacy.cmd` (both toggles 0 on v2.5.1 = v2.1 behaviour on
+  today's code): models present ⇒ the S2 commit's legacy-side refactor
+  (draw.rs dual dispatch, host.rs unpack-VS build) is innocent and this
+  env pair is tonight's playable-character config while the semantic
+  body-drop gets fixed for textures+models; models missing ⇒ that
+  refactor breaks legacy even with the gate off. Mechanism hunt in
+  code: multipass cull bound/args in the semantic CS; S1's legacy-side
+  damage via PS-side discard/alpha fed by mis-interpolated integer
+  elements (the bitcast fallback returns the corner-0 copy for EVERY k,
+  and integer elements go flat under native interp).
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
