@@ -571,7 +571,26 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   moments (mip-coarse candidate from E35, `texlevels` census pending).
   Perf in band: 21-47 fps at 720p. Log archived
   `logs\play-2026-12-10-v24-textured.log`. Community: Zineu's report is
-  answered by this build; "Fixed" post ready with evidence once S17 lands. Precompile first, as the protocol
+  answered by this build; "Fixed" post ready with evidence once S17 lands.
+- **E39 — S17 root cause found (audit agent): the min(declared, threads)
+  clamp eats bodies.** Semantic path writes vertex records at `record[flat]`
+  and culls every primitive referencing `idx >= written_verts`
+  (lower.rs:14538, 14677-14689); body meshlets declare more vertices than
+  the program's thread count (skinning typical: 64 threads / 128+ verts) →
+  most prims culled → whole body vanishes, while small meshlets (hair
+  cards, the dog NPC) fit in threads and survive — exactly the field
+  pattern (floating heads, walking dog). Dark blobs = multi-pass export
+  overwrite / programs ignoring SetMeshOutputCounts leaving live garbage
+  words (lower.rs:6263-6267 skips GS_ALLOC_REQ; foliage/water dynamic
+  meshlets). Ruled out with line proof: integer/skinning attrs (MS reads
+  raw buffer, S1 touches PS only), position row-alias (refusals=0), ring
+  capacity (stride=group_bytes consistent, sentinel on overflow). Fix
+  strike S17: multi-pass export in the semantic CS (passes over
+  ceil(max/threads) for verts and prims, idx-based record addresses,
+  pre-cull over max_primitives, args 3*max_primitives), toggle
+  LARP_MESH_MULTIPASS default ON + shader_cache hash bit; draft hunks in
+  flight from the port agent. USER PRIORITY (Ozan, same night): characters
+  and world objects flawless first; vp-launcher polish deferred. Precompile first, as the protocol
   demanded: 103,163 pipelines in 1557 s, 75,658 compiled (scope turnover, as
   predicted). In the field v2.2's heap line landed exactly
   (`title slots past 901694 read a null slot count=1245184 end=901694`),
