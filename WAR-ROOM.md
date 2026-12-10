@@ -516,7 +516,27 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   stages bound lacking levels`, `title slots device calls wrote` — both
   censuses ~0 with highest < 606782 ⇒ interpolation collapse confirmed.
   Strikes re-ordered: S12-2 promoted to primary (S12-2a barycentrics port,
-  S12-2b semantic matching), S12-4 conditional on S0, S12-5 closed. Precompile first, as the protocol
+  S12-2b semantic matching), S12-4 conditional on S0, S12-5 closed.
+- **E36 — S1 landed (v2.4-S1 `d30d488`, S12-2a) + community intel (2026-12-10
+  evening TR).** Port applied from the archived nomesh patch: emit gains
+  `set_no_barycentrics`/`no_barycentrics` (+`LARP_NO_BARYCENTRICS` force),
+  host wiring follows the cap before first translation, lower.rs gates
+  (`avoids_barycentrics`/`native_interp`, `LARP_NOMESH_INTERP` default on)
+  route attribute reads to the rasterizer's own interpolation with the
+  corner-0 copy, integer elements flat; shader_cache keys on the three
+  switches. check + diag-check EXIT=0, tests exit 0; 4 files +123/-6.
+  Community (Discord, user is the public maintainer "spoffer" of Vice
+  Pascal): Zineu's GTX 1070 report ("models black/no colors or textures")
+  is S12 in the wild — the bundle is its fix; LOStSOPHIA's streamable
+  (today 16:45 TR, GTX 1080, fsr ultra + fg x2) shows a TEXTURED Pascal
+  world under a build labelled **"Larp (shader heap) 2026.12.10
+  09.37.51"** — field proof the heap-addressing side can alone restore
+  textures (silent bindless clamp past title_end stays invisible to the
+  CPU census: an S0 design gap, noted); user-supplied cross-ref number
+  **619654** (build/message id) pending match. Backlog: HDD streaming and
+  1050Ti-8GB asks = S15 candidates after textures. S2 (semantic matching,
+  option A: non-indexed ExecuteIndirect + primitive ring) in flight from
+  the port agent; package + single precompile after its commit. Precompile first, as the protocol
   demanded: 103,163 pipelines in 1557 s, 75,658 compiled (scope turnover, as
   predicted). In the field v2.2's heap line landed exactly
   (`title slots past 901694 read a null slot count=1245184 end=901694`),
