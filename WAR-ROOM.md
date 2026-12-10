@@ -549,7 +549,29 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   update / `host.tiles_send` waits compute but not copy flights) — first
   field sighting; promoted to a logged strike candidate (S16) pending their
   crash log/offset. Note for verification runs: texture verdicts on
-  `series-s.cmd` (foliage present), perf runs on `series-s-open.cmd`. Precompile first, as the protocol
+  `series-s.cmd` (foliage present), perf runs on `series-s-open.cmd`.
+- **E38 — VICTORY: v2.4 field-verified, THE WORLD IS TEXTURED (2026-12-10
+  ~20:40 TR).** Field run on `19421d8` after the 793 s precompile (17,393
+  new blobs = the semantic scope; 90,582 reused from old scopes — the
+  never-delete standing order paid for the speed): foliage with leaf
+  detail, ocean with foam and reflections, cloud banks, jungle islands,
+  hair cards with curls, the once-black "Just Like Paradise" cutscene now
+  over a textured sky. Log verdict: `unpack vertex shader: refused` = 0,
+  `pipelines: every queued one is made, made=103165`, zero ERRORs, only
+  known WARN classes — and `title slots past 606782` STILL present while
+  textures render: **truncation confirmed inactive; the two-agent
+  consensus (interpolation/semantic loss as the S12 root) validated in
+  the field.** S12 CLOSED; S13 (cinematic black) CLOSED (it was the same
+  interpolation root plus v2.2's indirect drops). Residuals, new strikes:
+  **S17** character bodies missing — floating hair/head shells and dark
+  blob artifacts in foliage/water scenes (draws healthy at 2.5-5.7k/frame,
+  refusals 0 → suspect the semantic plan's handling of skinning/blend
+  integer attributes or prim-sourced position in body programs; audit
+  agent dispatched); **S18** residual washed/blur beats on some cutscene
+  moments (mip-coarse candidate from E35, `texlevels` census pending).
+  Perf in band: 21-47 fps at 720p. Log archived
+  `logs\play-2026-12-10-v24-textured.log`. Community: Zineu's report is
+  answered by this build; "Fixed" post ready with evidence once S17 lands. Precompile first, as the protocol
   demanded: 103,163 pipelines in 1557 s, 75,658 compiled (scope turnover, as
   predicted). In the field v2.2's heap line landed exactly
   (`title slots past 901694 read a null slot count=1245184 end=901694`),
