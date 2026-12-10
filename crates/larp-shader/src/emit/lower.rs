@@ -269,10 +269,26 @@ struct MeshEmulState {
     /// unpack VS walks; legacy is the global vertex ring with the compacted
     /// index buffer.
     semantic: bool,
+    /// The semantic scheme with the declared maxima materialized
+    /// (`LARP_MESH_MULTIPASS`): a lane's k-th completed export targets slot
+    /// `k * threads + flat` (the console export bus's order), its pass
+    /// counted in an LDS cell of its own. Single-pass folds the maxima to
+    /// the thread count and keeps the count at zero.
+    multipass: bool,
+    /// The group's thread count: the slot stride between passes.
+    threads: u32,
+    /// The export passes the maxima take, `[vertices, primitives]`: the
+    /// prologue's pre-cull unrolls one guarded store a primitive pass (as
+    /// the native pre-cull does).
+    passes: [u32; 2],
+    /// First LDS dword of the lanes' pass counters (a lane's vertex cell at
+    /// `+flat`, its primitive cell at `+threads + flat`); zeroed in the
+    /// prologue, unused when !`multipass`.
+    cnt_lds: u32,
     /// Dwords one group claims from the slice counter (the semantic scheme).
     group_dwords: u32,
-    /// The vertex and primitive records a group's lanes write (the declared
-    /// maxima clamped to the thread count).
+    /// The vertex and primitive records a group's slice holds: the declared
+    /// maxima (multi-pass), or them folded to the thread count (single).
     written_verts: u32,
     written_prims: u32,
     base_vert_lds: u32,
@@ -2741,8 +2757,27 @@ impl<'a> Lower<'a> {
             if host_emulates_mesh() {
                 let layout = super::mesh_vs::MeshVertexLayout::from_outputs(&s.outputs);
                 let prim_layout = super::mesh_vs::MeshVertexLayout::from_outputs(&s.prims);
-                let written_verts = ms.max_vertices.min(ms.threads).max(1);
-                let written_prims = ms.max_primitives.min(ms.threads).max(1);
+                let semantic = super::mesh_semantic();
+                // Multi-pass materializes the declared maxima: the k-th
+                // completed export of a lane targets slot k * threads + flat,
+                // so the vertices and primitives past the thread count are
+                // written instead of folded away (and their primitives
+                // culled, eating bodies).
+                let multipass = semantic && super::mesh_multipass();
+                let written_verts = if multipass {
+                    ms.max_vertices.max(1)
+                } else {
+                    ms.max_vertices.min(ms.threads).max(1)
+                };
+                let written_prims = if multipass {
+                    ms.max_primitives.max(1)
+                } else {
+                    ms.max_primitives.min(ms.threads).max(1)
+                };
+                let passes = [
+                    written_verts.div_ceil(ms.threads.max(1)),
+                    written_prims.div_ceil(ms.threads.max(1)),
+                ];
                 // One group's slice in dwords: the packed index words, the
                 // vertex records, the primitive records (the layout the
                 // unpack VS walks, `mesh_vs::MeshEmuInfo::group_bytes`).
@@ -2751,10 +2786,20 @@ impl<'a> Lower<'a> {
                     + written_prims * prim_layout.total_dwords();
                 let base_vert_lds = s.lds_dwords;
                 s.lds_dwords += 1;
+                // The lanes' export pass counters: a dword a lane, vertices
+                // then primitives (two cells a lane at most, threads <= 128).
+                let cnt_lds = s.lds_dwords;
+                if multipass {
+                    s.lds_dwords += 2 * ms.threads;
+                }
                 mesh_emul = Some(MeshEmulState {
                     layout,
                     prim_layout,
-                    semantic: super::mesh_semantic(),
+                    semantic,
+                    multipass,
+                    threads: ms.threads,
+                    passes,
+                    cnt_lds,
                     group_dwords,
                     written_verts,
                     written_prims,
@@ -6274,11 +6319,21 @@ impl<'a> Lower<'a> {
             return Err("a mesh shader beyond the host's limits");
         }
         if let Some(base_vert_lds) = self.mesh_emul.as_ref().map(|e| e.base_vert_lds) {
-            let (semantic, group_dwords, written_verts, written_prims) = self
-                .mesh_emul
-                .as_ref()
-                .map(|e| (e.semantic, e.group_dwords, e.written_verts, e.written_prims))
-                .expect("checked");
+            let (semantic, multipass, group_dwords, written_verts, written_prims, passes_prims, cnt_lds) =
+                self.mesh_emul
+                    .as_ref()
+                    .map(|e| {
+                        (
+                            e.semantic,
+                            e.multipass,
+                            e.group_dwords,
+                            e.written_verts,
+                            e.written_prims,
+                            e.passes[1],
+                            e.cnt_lds,
+                        )
+                    })
+                    .expect("checked");
             let max_verts = self.host_word(
                 RootType::Other(super::shader::USER_MESH_MAX_VERTS),
                 0,
@@ -6356,6 +6411,22 @@ impl<'a> Lower<'a> {
                 self.s.m.store(c, ptr, chosen);
             }
             self.end_guarded(at, &[]);
+            if multipass {
+                // Zero the lanes' export pass counters (the vertex cell, then
+                // the primitive cell): each lane reads and writes only its
+                // own cells, and the group sync below orders them before any
+                // export runs.
+                let cz = self.cur;
+                let lds = self.s.lds();
+                let cv = self.s.m.i32(cnt_lds);
+                let cv_off = self.s.m.bin(cz, Bin::Add, cv, flat);
+                let cell_v = self.s.m.element(cz, lds, cv_off);
+                self.s.m.store(cz, cell_v, zero);
+                let cp = self.s.m.i32(cnt_lds + threads);
+                let cp_off = self.s.m.bin(cz, Bin::Add, cp, flat);
+                let cell_p = self.s.m.element(cz, lds, cp_off);
+                self.s.m.store(cz, cell_p, zero);
+            }
             let c2 = self.cur;
             self.group_sync(c2);
             let lds = self.s.lds();
@@ -6365,31 +6436,46 @@ impl<'a> Lower<'a> {
             if semantic {
                 // Every index word of the group starts culled (bit 31), also
                 // the ones no lane exports: a word the ring held before would
-                // otherwise draw whatever its indices named.
+                // otherwise draw whatever its indices named. Multi-pass: the
+                // slots past the lanes' first pass too, one unrolled guarded
+                // store a pass (as the native pre-cull below does).
                 let sentinel = self.s.m.i32(u32::MAX);
                 let valid = self.s.m.cmp(c2, pred::NE, base_v, sentinel);
                 let wp = self.s.m.i32(written_prims);
-                let in_prims = self.s.m.cmp(c2, pred::IULT, flat, wp);
-                let both = self.s.m.bin(c2, Bin::And, valid, in_prims);
-                let pre_at = self.begin_guarded(Some(both));
-                let c3 = self.cur;
-                let iu = self.s.m.undef(self.s.t.i32);
-                let k2 = self.s.m.i32(2);
-                let base_bytes = self.s.m.bin(c3, Bin::Shl, base_v, k2);
-                let flat_sh = self.s.m.bin(c3, Bin::Shl, flat, k2);
-                let byte_off = self.s.m.bin(c3, Bin::Add, base_bytes, flat_sh);
-                let culled_word = self.s.m.i32(0x8000_0000);
-                let mask1 = self.s.m.i8(1);
-                let align4 = self.s.m.i32(4);
-                self.s.op(
-                    c3,
-                    "rawBufferStore.i32",
-                    Attr::NoUnwind,
-                    self.s.t.void,
-                    140,
-                    &[verts_h, byte_off, iu, culled_word, iu, iu, iu, mask1, align4],
-                );
-                self.end_guarded(pre_at, &[]);
+                for pass in 0..passes_prims {
+                    let idx = if pass == 0 {
+                        flat
+                    } else {
+                        let past = self.s.m.i32(pass * threads);
+                        self.s.m.bin(c2, Bin::Add, flat, past)
+                    };
+                    // Only the last pass reaches past the primitive count.
+                    let guard = ((pass + 1) * threads > written_prims)
+                        .then(|| self.s.m.cmp(self.cur, pred::IULT, idx, wp));
+                    let both = match guard {
+                        Some(g) => self.s.m.bin(self.cur, Bin::And, valid, g),
+                        None => valid,
+                    };
+                    let pre_at = self.begin_guarded(Some(both));
+                    let c3 = self.cur;
+                    let iu = self.s.m.undef(self.s.t.i32);
+                    let k2 = self.s.m.i32(2);
+                    let base_bytes = self.s.m.bin(c3, Bin::Shl, base_v, k2);
+                    let idx_sh = self.s.m.bin(c3, Bin::Shl, idx, k2);
+                    let byte_off = self.s.m.bin(c3, Bin::Add, base_bytes, idx_sh);
+                    let culled_word = self.s.m.i32(0x8000_0000);
+                    let mask1 = self.s.m.i8(1);
+                    let align4 = self.s.m.i32(4);
+                    self.s.op(
+                        c3,
+                        "rawBufferStore.i32",
+                        Attr::NoUnwind,
+                        self.s.t.void,
+                        140,
+                        &[verts_h, byte_off, iu, culled_word, iu, iu, iu, mask1, align4],
+                    );
+                    self.end_guarded(pre_at, &[]);
+                }
             }
             let emul = self.mesh_emul.as_mut().expect("checked");
             emul.base_vertex = Some(base_v);
@@ -14509,6 +14595,11 @@ impl<'a> Lower<'a> {
                 )
             })
         {
+            let (multipass, cnt_lds, threads) = self
+                .mesh_emul
+                .as_ref()
+                .map(|e| (e.multipass, e.cnt_lds, e.threads))
+                .expect("checked");
             if primitive && !semantic {
                 // The legacy scheme keeps no primitive records: the unpack VS
                 // zero-fills those outputs.
@@ -14518,10 +14609,40 @@ impl<'a> Lower<'a> {
             let flat = self.mesh_thread();
             let sentinel = self.s.m.i32(u32::MAX);
             let valid_base = self.s.m.cmp(self.cur, pred::NE, base_v, sentinel);
-            let emul_at = self.begin_guarded(Some(valid_base));
+            // Multi-pass: the slot this export targets is `pass * threads +
+            // flat`, the pass being the count of the lane's completed exports
+            // so far in its own LDS cell (vertices and primitives count
+            // apart; a primitive's param exports read the count the `exp
+            // prim` that completes it advances, `emit_indices`). Single-pass
+            // keeps the count at zero, so the slot is the lane's, as before.
+            let (cnt, cnt_ptr) = if multipass {
+                let cc = self.cur;
+                let lds = self.s.lds();
+                let coff = self.s.m.i32(cnt_lds + if primitive { threads } else { 0 });
+                let cell = self.s.m.bin(cc, Bin::Add, coff, flat);
+                let ptr = self.s.m.element(cc, lds, cell);
+                (self.s.m.load(cc, ptr), Some(ptr))
+            } else {
+                (self.s.m.i32(0), None)
+            };
+            let idx = if multipass {
+                let cc = self.cur;
+                let tv = self.s.m.i32(threads);
+                let pass_base = self.s.m.bin(cc, Bin::Mul, cnt, tv);
+                self.s.m.bin(cc, Bin::Add, pass_base, flat)
+            } else {
+                flat
+            };
+            let limit = self
+                .s
+                .m
+                .i32(if primitive { written_prims } else { written_verts });
+            let in_range = self.s.m.cmp(self.cur, pred::IULT, idx, limit);
+            let go = self.s.m.bin(self.cur, Bin::And, valid_base, in_range);
+            let emul_at = self.begin_guarded(Some(go));
             let c = self.cur;
             // The record's bytes: legacy, the lane's slot in the global vertex
-            // ring; semantic, the lane's vertex or primitive record inside the
+            // ring; semantic, the slot's vertex or primitive record inside the
             // group's slice ([index words | vertex records | primitive records]).
             let v_base = if semantic {
                 let k2 = self.s.m.i32(2);
@@ -14535,12 +14656,12 @@ impl<'a> Lower<'a> {
                     .s
                     .m
                     .i32(if primitive { prim_dwords * 4 } else { vertex_dwords * 4 });
-                let rel = self.s.m.bin(c, Bin::Mul, flat, stride);
+                let rel = self.s.m.bin(c, Bin::Mul, idx, stride);
                 let region_v = self.s.m.i32(region);
                 let at_region = self.s.m.bin(c, Bin::Add, base_bytes, region_v);
                 self.s.m.bin(c, Bin::Add, at_region, rel)
             } else {
-                let v_idx = self.s.m.bin(c, Bin::Add, base_v, flat);
+                let v_idx = self.s.m.bin(c, Bin::Add, base_v, idx);
                 let stride = self.s.m.i32(stride_bytes);
                 self.s.m.bin(c, Bin::Mul, v_idx, stride)
             };
@@ -14592,6 +14713,18 @@ impl<'a> Lower<'a> {
                 );
             }
             self.end_guarded(emul_at, &[]);
+            if multipass && !primitive && e.done {
+                // The lane's vertex slot advances once its export completes
+                // (`done`): the attribute exports of one vertex, however many
+                // instructions they span, share the slot. The advance sits
+                // under the export's own lane guard but outside the range
+                // and base guards: the hardware consumed the slot either way.
+                let ci = self.cur;
+                let one = self.s.m.i32(1);
+                let next = self.s.m.bin(ci, Bin::Add, cnt, one);
+                self.s.m
+                    .store(ci, cnt_ptr.expect("multipass cell"), next);
+            }
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -14672,11 +14805,18 @@ impl<'a> Lower<'a> {
         let z = self.s.m.i32(0);
         let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
         // A primitive that names a vertex past the declared count, or one
-        // no lane writes (lane n writes vertex n alone), is culled too: the
-        // host would read a vertex nothing set, at any position.
+        // no lane writes (single-pass and the native mesh: lane n writes
+        // vertex n alone), is culled too: the host would read a vertex
+        // nothing set, at any position. Multi-pass writes the vertices past
+        // the thread count as well, so the bound is the declared maximum.
+        let multipass = self.mesh_emul.as_ref().is_some_and(|e| e.multipass);
         let written = self.s.mesh.map(|m| {
-            m.max_vertices
-                .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
+            if multipass {
+                m.max_vertices
+            } else {
+                m.max_vertices
+                    .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
+            }
         });
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
@@ -14713,21 +14853,52 @@ impl<'a> Lower<'a> {
             let culled = self.s.m.bin(c, Bin::Or, culled, deg);
             if semantic {
                 // The console's packed word (3 corner fields of 10 bits) goes
-                // to the group's own slot; a live lane overwrites its pre-culled
-                // word. No index buffer and no compaction: the draw covers
-                // every primitive slot of the claimed groups, and the unpack
-                // VS sends the culled words off-screen.
+                // to the group's own slot for the lane's pass, `pidx =
+                // pass * threads + flat` (the index words lead the group's
+                // slice, so the word's bytes are `(base_v + pidx) << 2`); a
+                // live lane overwrites its pre-culled word. No index buffer
+                // and no compaction: the draw covers every primitive slot of
+                // the claimed groups, and the unpack VS sends the culled
+                // words off-screen.
+                let (multipass, cnt_lds, threads, written_prims) = self
+                    .mesh_emul
+                    .as_ref()
+                    .map(|e| (e.multipass, e.cnt_lds, e.threads, e.written_prims))
+                    .expect("checked");
                 let sentinel = self.s.m.i32(u32::MAX);
                 let valid = self.s.m.cmp(c, pred::NE, base_v, sentinel);
+                // The lane's primitive pass: its count of `exp prim` exports
+                // so far (the primitive's param exports read the same count
+                // and do not advance it: the word that completes the
+                // primitive does, below).
+                let (cnt, cnt_ptr) = if multipass {
+                    let lds = self.s.lds();
+                    let poff = self.s.m.i32(cnt_lds + threads);
+                    let cell = self.s.m.bin(c, Bin::Add, poff, flat);
+                    let ptr = self.s.m.element(c, lds, cell);
+                    (self.s.m.load(c, ptr), Some(ptr))
+                } else {
+                    (self.s.m.i32(0), None)
+                };
+                let pidx = if multipass {
+                    let tv = self.s.m.i32(threads);
+                let pass_base = self.s.m.bin(c, Bin::Mul, cnt, tv);
+                    self.s.m.bin(c, Bin::Add, pass_base, flat)
+                } else {
+                    flat
+                };
+                let wpv = self.s.m.i32(written_prims);
+                let in_range = self.s.m.cmp(c, pred::IULT, pidx, wpv);
                 let on = self.s.m.bool(true);
                 let not_culled = self.s.m.bin(c, Bin::Xor, culled, on);
-                let live = self.s.m.bin(c, Bin::And, valid, not_culled);
+                let va = self.s.m.bin(c, Bin::And, valid, in_range);
+                let live = self.s.m.bin(c, Bin::And, va, not_culled);
                 let word_at = self.begin_guarded(Some(live));
                 let c_w = self.cur;
                 let k2 = self.s.m.i32(2);
                 let base_bytes = self.s.m.bin(c_w, Bin::Shl, base_v, k2);
-                let flat_shw = self.s.m.bin(c_w, Bin::Shl, flat, k2);
-                let byte_off = self.s.m.bin(c_w, Bin::Add, base_bytes, flat_shw);
+                let pidx_shw = self.s.m.bin(c_w, Bin::Shl, pidx, k2);
+                let byte_off = self.s.m.bin(c_w, Bin::Add, base_bytes, pidx_shw);
                 let iu = self.s.m.undef(self.s.t.i32);
                 let mask1 = self.s.m.i8(1);
                 let align4 = self.s.m.i32(4);
@@ -14740,6 +14911,15 @@ impl<'a> Lower<'a> {
                     &[verts_h, byte_off, iu, x, iu, iu, iu, mask1, align4],
                 );
                 self.end_guarded(word_at, &[]);
+                if multipass {
+                    // The slot advances whether or not the word was culled:
+                    // the hardware consumed the lane's export either way.
+                    let ci = self.cur;
+                    let one = self.s.m.i32(1);
+                    let next = self.s.m.bin(ci, Bin::Add, cnt, one);
+                    self.s.m
+                        .store(ci, cnt_ptr.expect("multipass cell"), next);
+                }
                 self.end_guarded(at, &[]);
                 return Ok(());
             }

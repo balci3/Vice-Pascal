@@ -183,6 +183,21 @@ pub fn mesh_semantic() -> bool {
     })
 }
 
+/// `LARP_MESH_MULTIPASS`: whether an emulated mesh shader's lanes may export
+/// more vertices and primitives than there are threads: the k-th completed
+/// export of a lane targets slot `k * threads + flat` (the console export
+/// bus's order), so the declared maxima are materialized instead of folded
+/// to the thread count (which culls every primitive naming a vertex past it,
+/// eating bodies). On by default; `0` keeps the single-pass fold. Only the
+/// semantic scheme (`mesh_semantic()`) has the group slices the passes need.
+/// Read once; part of the translation, so the shader cache keys on it.
+pub fn mesh_multipass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_MESH_MULTIPASS").ok().as_deref().map(str::trim) != Some("0")
+    })
+}
+
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
