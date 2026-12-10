@@ -156,7 +156,11 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         // Version 3: the v2.5 multi-pass translation served v2.4's single-pass
         // blobs from the cache in the field (0 compiled, 0 written): rotate
         // every entry instead of hunting the key that failed to turn.
-        3
+        // Version 4: the v2.6 retain-revert (S19) changed pixel translations
+        // whose signature carries barycentrics, yet the v2.6 precompile hit
+        // every v2.5.1 blob (0 compiled, 83101 cached): rotate again, same
+        // lever as v2.5.1.
+        4
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
