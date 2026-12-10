@@ -2058,7 +2058,15 @@ pub fn host_nvidia() -> bool {
 /// their plain rows until their upload side is proven; the pixel stage, where the flicker and
 /// speckle of #433 live, keeps the fix.
 fn user_zero_wanted(stage: HwStage) -> bool {
-    host_nvidia() && stage == HwStage::Ps
+    // S20 (E48): #433 fixes stale reads in pixel programs of NATIVE mesh-shader
+    // pipelines. A host that emulates mesh shaders (this fork on Pascal) has no
+    // such pipelines, so the fix buys nothing here — and the field bisect (v1.7
+    // bodies present, v1.8 bodies gone, #433 the only geometry-touching change in
+    // that window) shows even the pixel-stage +zero breaks the emulated body path:
+    // the mesh-emul pixel program asks for a USER_ZERO root the emulated pipeline
+    // never binds, so the body PS reads a row the draw never filled. #433 stays for
+    // native-mesh hosts (where it kills the flicker) and is off for emulated ones.
+    host_nvidia() && stage == HwStage::Ps && !host_emulates_mesh()
 }
 
 /// Whether the host GPU supports `SV_Barycentrics` and `attributeAtVertex`
