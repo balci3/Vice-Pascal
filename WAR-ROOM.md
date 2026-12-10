@@ -708,6 +708,25 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   SHA E99B16F8 (EXE_MATCH), commit 4cef079, kept larp-v26.exe; second
   precompile in flight and MUST show compiled>0 (~83k, ~20-25 min)
   before the field run on series-s.cmd. Owner stands by for the GO call.
+- **E45 — THE PARADOX DISSOLVES: compiled/cached was the PSO-blob counter,
+  never the DXIL freshness (2026-12-11 ~01:00 TR).** Three precompiles
+  (v2.6, v2.6.1, v2.6.1+fresh dir) all said `0 compiled, 83101 cached`,
+  yet 75,681 NEW hex entries appeared under cache\shaders: shader_cache.rs
+  build() hashes the translator's SOURCES (larp_shader::sources() +
+  include_str!(shader_cache.rs)) plus every LARP_ switch a translation
+  reads, so the content-addressed translation layer rotates on every code
+  change and every toggle — correctly. The `compiled/cached` progress
+  counts the pipeline PSO-blob layer (game-side state only, rightly
+  stable), and blobs reference DXIL from the hex layer at load, so blob
+  hits never serve stale code. Corollaries: E40's purge and v2.5.1's
+  2→3 bump were theatre (harmless); tonight's toggle runs WERE valid at
+  the DXIL level (switches are in the build key); v2.5's multipass DID
+  reach the field; the v2.6 fix is ALREADY in the hex layer (75k fresh
+  translations). LARP_PIPELINE_CACHE_DIR=pipelines-v26 wrote 0 files
+  (precompile path ignores it) — moot. **GO issued on plain
+  series-s.cmd**: translations cached, PSO blobs cached, zero queue
+  expected; acceptance = bodies present + dropped indirect 0 + textures
+  kept.
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
