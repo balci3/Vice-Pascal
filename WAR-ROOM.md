@@ -698,6 +698,16 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   v24 L215-217, v251 L277-279; v13-good has ZERO) — consistent with the
   retain misalignment feeding pipeline-signature mismatches downstream.
   v2.6 acceptance line: those drops return to 0, like v1.3.
+- **E44 — v2.6.1: the converter version bump we nearly forgot (2026-12-11
+  ~00:40 TR).** The first v2.6 precompile returned `0 compiled, 83101
+  cached`: the pipeline-blob key (converter id + version + game-side
+  inputs) never turned for the S19 retain-revert, so the field run would
+  have replayed v2.5.1's buggy blobs and produced a FALSE NEGATIVE
+  verdict (the v2.5→v2.5.1 paradox, E40/d8b3bff, same lever). v2.6.1
+  rotates converter version 3→4 (shader_cache.rs), build EXIT=0, package
+  SHA E99B16F8 (EXE_MATCH), commit 4cef079, kept larp-v26.exe; second
+  precompile in flight and MUST show compiled>0 (~83k, ~20-25 min)
+  before the field run on series-s.cmd. Owner stands by for the GO call.
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
