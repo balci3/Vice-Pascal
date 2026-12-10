@@ -139,6 +139,49 @@ pub use shader::{
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
+static NO_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether lowering avoids DXIL `SV_Barycentrics` / `attributeAtVertex` entirely:
+/// set by `larp-gpu` when the host device reports no barycentrics, or forced
+/// with `LARP_NO_BARYCENTRICS=1` for a standalone translation run.
+pub fn set_no_barycentrics(on: bool) {
+    NO_BARYCENTRICS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_no_barycentrics`].
+pub fn no_barycentrics() -> bool {
+    if NO_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| std::env::var_os("LARP_NO_BARYCENTRICS").is_some_and(|v| v != "0" && !v.is_empty()))
+}
+
+/// `LARP_NOMESH_INTERP`: on a host without barycentrics, whether attribute
+/// reads fall back to the rasterizer's own interpolation (the element is
+/// declared with the console's interpolation mode and read normally) instead
+/// of the old constant folds. On by default; `0` keeps the folds. Read once;
+/// part of the translation, so the shader cache keys on it.
+pub fn nomesh_interp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_NOMESH_INTERP").ok().as_deref().map(str::trim) != Some("0")
+    })
+}
+
+/// `LARP_MESH_SEMANTIC`: whether emulated mesh shaders take the semantic
+/// output plan (the unpack vertex shader is matched to the pixel shader's
+/// inputs by name, per-primitive attributes come from the primitive ring)
+/// instead of the row/col guess with zero-filled primitive outputs. On by
+/// default; `0` keeps the old pass-through VS. Read once; part of the
+/// translation, so the shader cache keys on it.
+pub fn mesh_semantic() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_MESH_SEMANTIC").ok().as_deref().map(str::trim) != Some("0")
+    })
+}
+
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 

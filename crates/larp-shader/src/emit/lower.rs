@@ -2043,6 +2043,19 @@ pub fn host_supports_barycentrics() -> bool {
     HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether lowering keeps away from `SV_Barycentrics` / `attributeAtVertex`:
+/// the host was asked and has none, or it was told so (`super::set_no_barycentrics`).
+fn avoids_barycentrics() -> bool {
+    super::no_barycentrics() || !host_supports_barycentrics()
+}
+
+/// Whether attribute reads under [`avoids_barycentrics`] take the rasterizer's
+/// own interpolation (the native fallback of the ported patch) instead of the
+/// constant folds: `LARP_NOMESH_INTERP`, on by default (`super::nomesh_interp`).
+fn native_interp() -> bool {
+    avoids_barycentrics() && super::nomesh_interp()
+}
+
 /// Whether mesh shaders should be lowered to compute shaders + a pass-through VS
 /// for GPUs without hardware mesh shader support. Defaults to `false`.
 static HOST_EMULATES_MESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2479,7 +2492,7 @@ impl<'a> Lower<'a> {
         }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
-        if s.pixel && !host_supports_barycentrics() {
+        if s.pixel && avoids_barycentrics() {
             s.inputs.retain(|e| e.kind != 28);
         }
         s.outputs = x.outputs.clone();
@@ -3956,7 +3969,8 @@ impl<'a> Lower<'a> {
     /// shortcut: triangles only; on lines and points the console's i and j
     /// are not checked against the host's weights.
     fn barycentric(&mut self, kind: Barycentric, index: u8) -> Val {
-        if !host_supports_barycentrics() {
+        if avoids_barycentrics() {
+            // (as the ported patch: a direct weight read folds to the centroid)
             const CENTROID_BARYCENTRIC_BITS: u32 = (1.0f32 / 3.0f32).to_bits();
             return Val::I32(self.s.m.i32(CENTROID_BARYCENTRIC_BITS));
         }
@@ -12425,7 +12439,7 @@ impl<'a> Lower<'a> {
                 ..
             } => {
                 let mode = interp_mode(barycentric).ok_or("pull-model interpolation")?;
-                let eval = if self.per_vertex(attribute.row) {
+                let eval = if self.per_vertex(attribute.row) && !native_interp() {
                     // The element is read per vertex elsewhere, so it is
                     // constant: weigh its vertices with SV_Barycentrics.
                     let mut ij = [None; 2];
@@ -12579,7 +12593,9 @@ impl<'a> Lower<'a> {
     /// interpolation with computed barycentrics, or P10 or P20): then its
     /// element is declared constant and read with `attributeAtVertex`.
     fn per_vertex(&self, row: u8) -> bool {
-        if !host_supports_barycentrics() {
+        // The old folds need this "no row is read per vertex" lie; the native
+        // fallback needs the truth (its Eval::Mode arm asks per_vertex).
+        if avoids_barycentrics() && !super::nomesh_interp() {
             return false;
         }
         self.x.io.interps.iter().any(|(_, i)| match *i {
@@ -12604,7 +12620,8 @@ impl<'a> Lower<'a> {
 
     /// Channel `ch` of input row `row` evaluated as `eval` says, as raw bits.
     fn eval_channel(&mut self, row: u8, ch: u8, eval: Eval) -> Result<V, Why> {
-        if !host_supports_barycentrics()
+        if avoids_barycentrics()
+            && !super::nomesh_interp()
             && let Eval::Weights { p0, .. } = eval
         {
             if !p0 {
@@ -12643,8 +12660,39 @@ impl<'a> Lower<'a> {
         let (id, col) = self
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
+        let native_fallback = native_interp();
+        let is_float = self.s.inputs[id].comp == 9;
+        // The interpolation mode the console's signature declares for the row:
+        // under the fallback every read of the row must declare the same one,
+        // or the element comes out interpolated two ways (a refusal).
+        let native_mode = if native_fallback && is_float {
+            self.x
+                .io
+                .interps
+                .iter()
+                .find_map(|(_, i)| match *i {
+                    Interp::Interpolated {
+                        attribute,
+                        barycentric,
+                        ..
+                    } if attribute.row == row => interp_mode(barycentric),
+                    _ => None,
+                })
+        } else {
+            None
+        };
         let mode = match eval {
-            Eval::Mode(mode) => mode,
+            Eval::Mode(mode) => {
+                if native_fallback && !is_float {
+                    // An integer element cannot interpolate: flat, as DXIL wants it.
+                    1
+                } else if native_fallback && self.per_vertex(row) {
+                    native_mode.unwrap_or(mode)
+                } else {
+                    mode
+                }
+            }
+            Eval::Weights { .. } if native_fallback && is_float => native_mode.unwrap_or(2),
             Eval::Weights { .. } => 1,
         };
         let e = &mut self.s.inputs[id];
@@ -12658,6 +12706,18 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
+        if native_fallback {
+            // No `attributeAtVertex`: the corner-0 weight reads the natively
+            // interpolated element, the other weights read zero.
+            return if p0 {
+                match self.load_any_input(id, col) {
+                    Val::I32(x) => Ok(x),
+                    _ => Err("an input"),
+                }
+            } else {
+                Ok(self.s.m.i32(0))
+            };
+        }
         let v0 = self.vertex_input(id, col, 0);
         let c = self.cur;
         let mut acc = p0.then_some(v0);
@@ -12677,6 +12737,14 @@ impl<'a> Lower<'a> {
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
     fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+        if native_interp() {
+            // No `attributeAtVertex` on this host: the corner-0 copy of the
+            // natively interpolated element (bitcast, the caller wants f32).
+            return match self.load_any_input(id, col) {
+                Val::I32(x) => self.s.m.cast(self.cur, Cast::Bitcast, x, self.s.t.f32),
+                _ => self.s.m.f32(0),
+            };
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;

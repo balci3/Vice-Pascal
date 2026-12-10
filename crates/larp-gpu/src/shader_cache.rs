@@ -77,6 +77,9 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::host_uses_wave32()),
             u8::from(larp_shader::emit::host_supports_barycentrics()),
             u8::from(larp_shader::emit::host_emulates_mesh()),
+            u8::from(larp_shader::emit::no_barycentrics()),
+            u8::from(larp_shader::emit::nomesh_interp()),
+            u8::from(larp_shader::emit::mesh_semantic()),
             // And whether the host is NVIDIA's, whose graphics stages read user
             // data at rows the driver cannot know (`emit::USER_ZERO`, #433).
             u8::from(larp_shader::emit::host_nvidia()),

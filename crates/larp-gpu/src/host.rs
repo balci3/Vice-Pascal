@@ -2031,6 +2031,9 @@ fn create() -> windows::core::Result<Host> {
         }
         let caps = HostCaps::query(&device);
         larp_shader::emit::set_host_barycentrics(caps.barycentrics);
+        // The no-barycentrics fallback of the translator follows the cap: it
+        // must be on before the first translation runs (shader_cache keys on it).
+        larp_shader::emit::set_no_barycentrics(!caps.barycentrics);
         larp_shader::emit::set_host_emulates_mesh(caps.emulates_mesh);
         tracing::info!(
             mesh_shaders = caps.mesh_shaders,
