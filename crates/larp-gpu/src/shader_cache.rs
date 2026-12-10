@@ -153,7 +153,10 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn version(&self) -> u32 {
         // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        // Version 3: the v2.5 multi-pass translation served v2.4's single-pass
+        // blobs from the cache in the field (0 compiled, 0 written): rotate
+        // every entry instead of hunting the key that failed to turn.
+        3
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
