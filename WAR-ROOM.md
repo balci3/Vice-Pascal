@@ -625,6 +625,31 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   code identical): limits back to 606,782/999,999 ⇒ v2.1's blob scope is
   valid ⇒ NO precompile for v2.3.** v22 exe and its scope stay on disk
   (standing order).
+- **E41 — v1.3 FIELD VERDICT: GOOD; the model regression is bisected into
+  today's S1/S2 window (2026-12-10 ~22:45 TR).** User ran
+  `series-s-v13.cmd` (bin\larp-v13.exe, tag v1.3, SHA 7C5BE50D): FULL
+  models AND textures — prologue cutscene with both officers fully
+  textured (2445 draws/frame), station interior with six textured peds
+  (2740 draws/frame), F9 census healthy (streaming textures 2.5 GB,
+  geometry 860 MB, mesh emul ring 160 MB, pipelines 69280); the first-run
+  on-the-fly translation queue drained ~50k entries per 40 s
+  (79967→29320), zero ERROR/panic lines. Evidence archived
+  `logs\play-2026-12-10-v13-good.log`. Bisect anchors now solid: v1.3
+  GOOD (models+textures) → v2.1 models present, untextured → v2.4/v2.5/
+  v2.5.1 textures restored but models MISSING ⇒ the model breaker lies
+  strictly inside today's S1 (d30d488) / S2 (19421d8) window (v2.2/v2.3
+  were revert+packaging, code = v2.1). Next single-run discriminator,
+  NO new build: `bin\larp-v24s1.exe` (built 20:01:52, between d30d488 and
+  19421d8 = v2.1 code + S1 only) via new `series-s-v24s1.cmd`. Reading
+  the 2x2: models present + textures present ⇒ S1 alone carries both
+  wins, S2 is pure damage → revert S2; models present + flat ⇒ S2 broke
+  models but owns the texture win → fix inside S2 (export/cull path),
+  keep semantic matching; models missing + textures present ⇒ S1 broke
+  models and owns textures → fix inside S1; models missing + flat ⇒
+  both halves implicated, escalate to per-toggle runs on v2.5.1
+  (LARP_MESH_SEMANTIC=0 / LARP_NOMESH_INTERP=0). v24s1's blob scope is
+  empty post-purge → expect ONE on-the-fly queue screen (~1-2 min),
+  same as v1.3's first launch; do not close it.
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
