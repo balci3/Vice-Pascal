@@ -762,6 +762,25 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   v1.4-1.6 changes are) and **v1.9** (pixel-only #433; bodies present ⇒
   v1.9 fixed it and v2.0/v2.1 re-broke it; absent ⇒ #433 itself is guilty
   even narrowed). Exes ready: larp-v17, larp-v18, larp-v19, larp-v21.
+- **E48 — v1.7 PRESENT: #433 (v1.8) is the single culprit commit
+  (2026-12-11 ~01:00 TR).** Owner ran `series-s-v17.cmd`: FULL bodies +
+  textures (three officers by the cruiser, the interior crowd with torsos
+  and arms) — identical to v1.3. So the window collapses to exactly
+  **v1.7 (good) → v1.8 (bad)**, and v1.8's only geometry-touching change is
+  the #433 USER_ZERO port. Mechanism read: `draw.rs:2915 host_word` returns
+  `0` for `USER_ZERO`, so `row + zero == row` numerically — the ONLY effect
+  is making the row address data-dependent (defeat driver constant-fold).
+  That is harmless for normal programs, but the mesh-emulation path builds
+  its OWN root signature / binds `mesh_emul_bind`; if the post-#433 pixel
+  program now expects a USER_ZERO root slot the mesh-emul pipeline never
+  provides, the body PS binds short → reads garbage → bodies vanish. v1.9
+  stopped the VS/mesh stages from requesting it but LEFT the pixel stage
+  requesting it, and v2.1 (has v1.9) is still body-less ⇒ the pixel-stage
+  #433 is the offender on the emulated path. DECISIVE FIX DIRECTION: gate
+  `user_zero_wanted` to also require `!host_emulates_mesh()` (our Pascal
+  case emulates mesh; #433's benefit was for native mesh-shader pixel
+  programs we do not have). Confirm with the v1.9 run (pixel-only): if v1.9
+  is ALSO body-less, the gate is the fix; then rebuild v2.7 and field-test.
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
