@@ -671,6 +671,33 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   damage via PS-side discard/alpha fed by mis-interpolated integer
   elements (the bitcast fallback returns the corner-0 copy for EVERY k,
   and integer elements go flat under native interp).
+- **E43 — S19: the missing-models root cause is a 3-line UNGATED hunk of S1
+  (2026-12-11 ~00:20 TR).** The owner's intuition ("sorun çok basit bir
+  yerde") confirmed by code reading while the log-forensics subagent
+  (deepseek-v4.1-flash) swept the archives: lower.rs:2528-2530
+  `if s.pixel && avoids_barycentrics() { s.inputs.retain(|e| e.kind != 28); }`.
+  On Pascal `avoids_barycentrics()` is always true (host.rs wires
+  no_barycentrics from the cap; no env toggle can clear it), so EVERY
+  build since S1 shifted the POSITION of every later input in `s.inputs`
+  for pixel programs whose console signature carries barycentrics, while
+  the mesh-emul export plans kept the pre-retain order (legacy: row/col
+  guessed from the console signature; semantic: ring slots written by
+  the CS). Body programs (pull-model interpolation ⇒ barycentrics in the
+  signature) read misaligned attributes and vanish; barycentric-free
+  programs (world surfaces, hair cards) stay aligned — exactly the field
+  pattern: floating heads over a textured world (E38), every toggle run
+  still missing (no toggle gates the retain), v1.3/v2.1 good (no retain
+  there). Fix S19: revert the retain — the fold path and the native-interp
+  path never READ kind-28 elements, and v2.1 proved the unread
+  declaration harmless on this host. v2.6 PROVEN: check EXIT=0, tests 15/15, build EXIT=0, package SHA DD288D11 (EXE_MATCH), old exe kept as larp-v251.exe; precompile next (scope turns), field run series-s.cmd. Log-forensics subagent (deepseek-v4.1-flash)
+  corroborates: after ANSI-stripping (the SGR codes sit INSIDE words, so
+  naive greps read 0), the shader-replace hash set is identical 86/86 in
+  GOOD and BAD (folder/replacements eliminated); view-heap 606782,
+  dstorage, settings, capabilities identical; the ONLY BAD-only signature
+  is `indirect execution: dropped` x3 at world entry (play.log L210-212,
+  v24 L215-217, v251 L277-279; v13-good has ZERO) — consistent with the
+  retain misalignment feeding pipeline-signature mismatches downstream.
+  v2.6 acceptance line: those drops return to 0, like v1.3.
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
