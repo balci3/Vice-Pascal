@@ -727,6 +727,21 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   series-s.cmd**: translations cached, PSO blobs cached, zero queue
   expected; acceptance = bodies present + dropped indirect 0 + textures
   kept.
+- **E46 — S19 FALSIFIED in the field; honest correction (2026-12-11
+  ~01:15 TR).** v2.6.1 ran on series-s.cmd (boot queue 50,785, world
+  3217/2557/4347 draws, 0 ERROR) and the 3 `indirect execution: dropped`
+  (stride 12/20/16) are STILL present — but cross-checking the subagent's
+  own table reveals the same 3 drops also fired on v2.1's first world
+  opening (models PRESENT that night): the drops are a mesh-emul signature
+  event, orthogonal to model loss, so E43's acceptance line "drops→0" was
+  the wrong oracle and the retain revert did NOT restore bodies. Correct
+  anchors restated: v1.3 = models+textures both good; v2.1 = models
+  present/flat WITH the same 3 drops; v2.4/v2.5.1/v2.6.1 = models missing.
+  Body loss therefore lives in S1(d30d488)/S2(19421d8) but NOT in the
+  retain. Next: one clean anchor run on v2.1 TODAY (series-s-v21.cmd) to
+  rule environment in/out; then a clean-worktree S1-only build (the 20:01
+  v24s1 exe may have carried partial S2 WIP, invalidating it as a clean
+  S1 probe). v1.3 remains the playable fallback meanwhile.
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
