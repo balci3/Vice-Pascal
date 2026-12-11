@@ -8,6 +8,7 @@ Experimental fork of `larp` focused on bringing up **non-RT / non-Mesh-Shader GP
 - **Oracles added.** A mesh-drop census (per-branch drop counters, `mesh-drop census:` lines in the log) and a plan-feed census (classifies how the semantic unpack plan feeds every pixel input; a full offline sweep of 24,437 real mesh-emul pipeline pairings found zero misfeeds).
 - **Launchers.** `play-stable.cmd` = the verified playable configuration (legacy interpolation + legacy semantic path). `play-experimental.cmd` = the new semantic / native-interp / multipass path (artifacts tracked, see below). `precompile.cmd` warms the pipeline cache offline before first play. `series-s-isolateA/B.cmd` isolate single toggles for v2.11.1 verification.
 - **Rollback.** `bin\larp-v210.exe` is the previous field-verified build; copy it over `bin\larp.exe` to roll back.
+- **Display mode.** `Alt+Enter` toggles borderless fullscreen in game (the layer owns the key; DXGI's own is disabled); `LARP_DISPLAY_MODE=borderless|windowed` sets it at start and the shipped launchers start borderless. The swap chain keeps the title's output size and stretches to the window, so borderless fills the monitor without bars.
 
 ### Known issues (v2.11)
 
