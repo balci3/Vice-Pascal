@@ -1520,6 +1520,30 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   the owner (verified 2026): R580 = Pascal's last full-support branch,
   582.x security-only after; test 581.42 vs 472.12 with DDU + nv-profile
   re-run, same scenes.
+- **E78 — S37 landed: shared mesh-emul epoch (`LARP_MESH_EMU_EPOCH_SHARE`),
+  build `11A8ACA9` as `larp-epoch.exe` (2026-12-12 ~02:20 TR).** The
+  per-title-list epoch reset cost 640 KiB of copies + 6 full-range
+  barriers × ~180 lists/frame (mesh_emul.rs:1347); the share path moves
+  args/counters epochs to a 64-slot block pool: each recording resets ONLY
+  its own block inside its own list before its first compute
+  (`record_block_reset` mesh_emul.rs:1243-1300, owner-verified: narrow
+  offset/size barriers, copies into the passed list), 5 KiB + 4 narrow
+  barriers instead; vertex/index state pairs stay (mandatory). Slice-life
+  proof: block ownership (one recording at a time), one slot per list per
+  traversal (unit test), wrap ⇒ flush-before-reset, D3D12 list atomicity;
+  every miss/fallback = byte-identical legacy; gate off = old call order.
+  Diff +476/−30 mesh_emul.rs + +90/−26 draw.rs, lower.rs 0 bytes, no hunk
+  near draw.rs:2974. Tests larp-gpu 76/76 (5 new incl. two-recordings-
+  never-share-a-slot) + larp-shader 16/16 + check 0. Oracle: startup INFO
+  `mesh-emul epoch: shared` + ring line `shared=true`, `epochs` 180→~1.4/
+  frame, `copy_kb` ~128× down; success = horizon p99 −2..−4 ms with no
+  median regression; NULL result (p99 flat) kills the drain hypothesis
+  and the env stays out of presets (honest either way). Risk tell:
+  exploded/duplicated mesh = stale args ⇒ drop the env. Deployed
+  bin\larp-epoch.exe (new file), whitelist + LARP_MESH_EMU_EPOCH_SHARE,
+  A/B vehicle series-s-epoch.cmd (lsfg chain + share, larp-epoch.exe).
+  K3 (180→20 host lists, 4-6 ms) remains queued behind the owner's A/B
+  results; v2.13 will collect whatever survives the field.
 - **E76 — S35 landed: tight ring reservation `C8CEE5AC` as `larp-tight.exe`;
   police-scene discrimination protocol armed (2026-12-12 ~01:20 TR).**
   deepseek corrected the finding while fixing it: 256 = D3D12 spec
