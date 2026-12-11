@@ -1314,6 +1314,53 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   - Release v2.12 = pkg staging + 1018F89C as the shipped larp.exe +
     PLAY.cmd (shadow config default) + install docs; sanitized branch +
     tag to vice after owner-verify (prior push authorization scope).
+- **E69 — P+R agent reports verified; release v2.12 packaged; spike
+  family attributed to lasting first-ask waits (no fix, by discipline);
+  oracle PROVED the cascade layout (2026-12-11 ~20:00 TR).**
+  (a) ORACLE (play.log:266, owner-verified by reading): `shadow_mesh_policy
+  summary (first 40k draws)` — near cascades KEPT (128²/256²/768² s0-s1 and
+  sun-atlas 768x3072 slices 0-1 all `0/n`), far DROPPED FULLY (s2..s5 `n/n`,
+  atlas slice 2 `21617/21617`, slice 3 `586/586`), local 1024² `0/1` kept
+  (1024 not 1536 because directional_shadow_quality=low — correct). Startup
+  INFO :238 `policy=keep_near(2)`, retry INFO :146 `retry_wait_ms=32`; the
+  retry cap NEVER dropped in this run (no wait_retry INFO) ⇒ it is now a
+  safety net and the remaining spikes are by definition outside it.
+  (b) Spike family (617/929/1239/1558/2120 ms single-frame freezes): the
+  only unbounded layer wait left is `lasting` (compute/bake) FIRST-ask
+  `wait_for` (make.rs:358 filter excludes lasting; :360-361 → :643-685
+  compile on title thread); duration band matches bake-graphics (≤2.1 s,
+  %90 <0.45 s, make.rs:841-855). NOT retire (the 1557 ms spike sits at the
+  run's retire MINIMUM 477), NOT kept-trim (constant 12), NOT non-lasting
+  (cap on, never fired). No fix: capping lasting = dropping compute/bake
+  draws, which the code's own record says corrupted frames for minutes
+  (make.rs:511-517); attribution run recipe instead:
+  `LARP_LOG=info,larp_gpu::pipeline::make=debug` + `LARP_CARD_TIMES=1`
+  (acceptance: same 5 s window longest_s≥0.5 with lasting_wait_ms≥500 or
+  made_by_title_threads up ⇒ next strike = PREWARM those variants, not cap).
+  (c) VRAM denominator explained: overlay triple = used/target/budget;
+  budget is the SYSTEM's DXGI LocalBudget (10.1→8.4 between runs, not the
+  layer), target = budget − max(budget/8, 1280 MiB) (cardmem.rs:117-130) ⇒
+  7.15/8.85 match both runs. E65 correction: `ask_texture_drop` is the F10
+  TextureDetail menu option, NOT auto VRAM pressure (settings.rs:302).
+  (d) S-plan reordered: S31b FIRST = the advisor's own free win
+  `larp.exe nv-profile --mb 2048` (admin once; shrinks the 0.45-2.1 s
+  compile band); S29 ambient port DEFERRED (83 KB ambient.rs adds GPU work
+  at 0 fps gain; the right C2 tool is a 0.35↔0.175 DXIL A/B pair in the
+  existing no-rt shader-replace lane + owner's eye); S30 memory-lifecycle
+  DEFERRED (retire queue drains; the 1557 ms spike sat at its minimum);
+  S31 streaming reserve LAST (cardmem.rs:32-37 forbids cutting the title's
+  stream budget; only a bounded pause-reserve, gated, if the measurement
+  run proves CPU-side bursts).
+  (e) Release R verified: pkg-v212 (no .larp-root/Cargo.toml/.git/WAR-ROOM/
+  post-mortem; single bin\larp.exe 1018F89C; PLAY.cmd→bin\play.ps1 asks the
+  game path once, remembers play-path.txt, writes options.ini, starts the
+  S28 preset borderless), Vice-Pascal-2.12.zip 79 293 854 B SHA 5952A758,
+  330 entries, PLAY.cmd at root. DB9's refusal root-caused: policy.rs:11/
+  39-60 refuses caches under any ancestor with `.larp-root`; GitHub's
+  auto-generated SOURCE zips carry it (pkg zips never did) ⇒ release notes
+  + INSTALL.md say: binary zip only, extract outside the game folder.
+  gh CLI absent ⇒ the zip asset must be uploaded by the owner on the
+  GitHub release page (branch+tag push is mine).
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed

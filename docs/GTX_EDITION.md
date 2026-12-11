@@ -2,6 +2,14 @@
 
 Experimental fork of `larp` focused on bringing up **non-RT / non-Mesh-Shader GPUs** (tested on **NVIDIA GeForce GTX 1080 Ti 11 GB, Pascal, FL 12_1**) and adding general stutter, VRAM, and frame-pacing optimizations that also benefit RTX 20/30/40/50 cards.
 
+## v2.12 (2026-12-11) — the playable Pascal preset, one-click install
+
+- **Field-verified playable.** With the S28 preset (`LARP_SKIP_SHADOW_MESH=far`, 128 MiB upload arena, 32 ms pipeline retry cap) a GTX 1080 Ti runs the open world at **22 fps / 45 ms** outdoors (10 fps / 95 ms without the shadow skip), 16-22 fps indoors, **16 fps at night**; %1-low frame time fell from 1855 ms to 418 ms in the same scenes. `PLAY.cmd` ships exactly this preset.
+- **The 3.5 s stall, capped.** A first-seen graphics pipeline that missed the warm cache used to be compiled on the title thread at its next ask (one 3533 ms mono-frame measured). `LARP_PIPELINE_RETRY_WAIT_MS` caps that later wait per frame and leaves the compile to the workers; `32` ships in the preset, unset keeps the old behaviour.
+- **One-click install.** `PLAY.cmd` asks once for the game's exe (drag & drop), remembers it in `play-path.txt`, writes the game folder into `options.ini` and starts borderless with the preset. `INSTALL.md` covers extraction, first start, F10 settings, logs and rollback.
+- **Extract OUTSIDE the game folder.** The layer refuses caches under any folder tree marked by a `.larp-root` file (a larp source tree). GitHub's auto-generated *Source code* zips contain that marker — **use the binary release zip** (`Vice-Pascal-2.12.zip`), never the source archive, and never inside the game directory.
+- **One exe.** `bin\larp.exe` is the only executable shipped; rollback = keep the previous release folder and swap back.
+
 ## v2.11 (2026-12-11) — character models restored on mesh-emulating hosts
 
 - **The body-killer, found and fixed.** A constant collision: upstream #433's user-data zero (`USER_ZERO = 0x10a`) shared its code with the mesh-emulation ring's slice capacity (`USER_MESH_MAX_VERTS = 0x10A`, present since v1.7). The host user-data resolver answered the emulated mesh compute shader's capacity query with 0, so every emulated character draw was submitted with 0 primitives since v1.8 — the draw ran and was counted, nothing rasterized. One-line fix (the zero is now gated to non-compute reads; #433's pixel-side intent and the no-mesh-host crash fix are untouched). Bodies, uniforms, badges, patches and crowds render again on Pascal.
