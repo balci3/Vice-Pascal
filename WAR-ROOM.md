@@ -1287,6 +1287,33 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   local target would skip its row-1 slice (keep=3/4 rolls it back); visual:
   distant caster shadows vanish past cascade 1 by design, C5 blockiness NOT
   increased (resolution unchanged).
+- **E68 — FIELD VERDICT: series-s-shadow is the new playable default;
+  release v2.12 ordered with two agents; community install pain catalogued
+  (2026-12-11 ~19:30 TR).** Owner ran both launchers on 1018F89C (clean
+  single-variable A/B, screenshots + overlay):
+  - series-s-pascal (shadow OFF): outdoors 10 fps / 95.3 ms, %1 low 1855 ms,
+    longest 2665 ms, pipelines 4668, VRAM 5.8/8.8/10.1.
+  - series-s-shadow (`far`): outdoors **22 fps / 45.5-46.0 ms** (%1 low 418,
+    one window longest 99.7 ms), indoors 16-22 fps / 46-68 ms, night
+    **16 fps / 61 ms playable** (S23 defused as a playability blocker),
+    pipelines 4922→5235 in one session, VRAM 6.2-6.4/7.0-7.2/8.4.
+  - Verdict: shadow skip beats the prediction (15-16 fps expected, 22
+    measured); owner: "oynanabilir gibi, ms/fps dalgalanması çözüldü".
+    series-s-shadow config = release default.
+  - HONEST remainder: single spikes persist (longest 617/1239/1558/2120/929
+    ms windows, %0.1 133-1679 ms, GPU 78-100 %) — world-entry/streaming
+    family, NOT the non-lasting pipeline re-wait (retry=32 was ON in both
+    runs) ⇒ agent P assigned to attribute them (lasting compile? mips/
+    texevents drain? retire?) and port a gated fix only if certain.
+  - Community (Discord screenshot): DB9 extracted the release INSIDE the
+    game dir → layer refuses cache inside the larp source tree (exact error
+    quoted); pas asks series-s vs series-s open; spoffer reports huge FPS
+    drop with FSR off. All three = packaging/docs gaps, assigned to
+    agent R for the v2.12 release (standalone folder, PLAY.cmd drag-drop,
+    INSTALL.md answers, zip).
+  - Release v2.12 = pkg staging + 1018F89C as the shipped larp.exe +
+    PLAY.cmd (shadow config default) + install docs; sanitized branch +
+    tag to vice after owner-verify (prior push authorization scope).
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
