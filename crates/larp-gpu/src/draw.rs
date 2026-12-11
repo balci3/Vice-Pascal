@@ -5226,6 +5226,10 @@ impl State {
             return;
         }
         let mut batch = std::mem::take(&mut self.mesh_batch);
+        // The wraps/flushes/draws oracle (`crate::mesh_emul::note_flush`): the
+        // A/B compares the average draws one flush carried, both sides of the
+        // tight-reserve gate reporting through the same binary.
+        crate::mesh_emul::note_flush(batch.len() as u64);
         // The memo lives exactly as long as the batch it was built in.
         self.mesh_memo.clear();
         let Some(ring) = crate::mesh_emul::MeshEmulRing::ring() else {

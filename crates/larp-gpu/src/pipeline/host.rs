@@ -1391,9 +1391,36 @@ fn build_mesh_emul_pipeline(
     // 2) Shared lowered compute pipeline for the mesh stage, deduplicated per `ms.hash`.
     let compute_hp = get_or_build_mesh_emul_cs(host, ms, ms_t)?;
 
-    // D3D12 mesh shader spec maximums per threadgroup as safe upper-bound slice capacity.
+    // D3D12 mesh shader spec maximums per threadgroup: the widest slice
+    // capacity, and the legacy scheme's reservation when the tight gate is off
+    // (byte for byte, as before).
     const DEFAULT_MAX_VERTICES: u32 = 256;
     const DEFAULT_MAX_PRIMITIVES: u32 = 256;
+    // `LARP_MESH_EMU_TIGHT_RESERVE`: size the legacy scheme's slice by the
+    // emitter's proven per-group write ceiling (`lower.rs:2789-2798` with the
+    // 128-thread guard at `:6340`) instead of the spec maxima. The semantic
+    // scheme (`emu_meta`) sizes its slices by `group_bytes` already and keeps
+    // its caps unchanged.
+    let (max_vertices, max_primitives) = if emu_meta.is_none()
+        && crate::mesh_emul::tight_reserve_enabled()
+        && let Some(mesh) = &ms_t.mesh
+    {
+        let (vertices, primitives) = crate::mesh_emul::legacy_group_caps(
+            mesh.threads,
+            mesh.max_vertices,
+            mesh.max_primitives,
+        );
+        note_tight_legacy_caps(
+            mesh.threads,
+            mesh.max_vertices,
+            mesh.max_primitives,
+            vertices,
+            primitives,
+        );
+        (vertices, primitives)
+    } else {
+        (DEFAULT_MAX_VERTICES, DEFAULT_MAX_PRIMITIVES)
+    };
 
     Some(HostPipeline {
         compute: false,
@@ -1402,8 +1429,8 @@ fn build_mesh_emul_pipeline(
             compute: compute_hp,
             vertex_stride: ms_t.host.mesh_vertex_stride,
             draw_verts_param,
-            max_vertices: DEFAULT_MAX_VERTICES,
-            max_primitives: DEFAULT_MAX_PRIMITIVES,
+            max_vertices,
+            max_primitives,
             group_bytes: emu_meta.as_ref().map_or(0, |m| m.group_bytes()),
             max_group_primitives: emu_meta.as_ref().map_or(0, |m| m.max_primitives),
             compact_compatible: emu_meta.is_some() && crate::mesh_emul::compact_enabled(),
@@ -1421,6 +1448,37 @@ fn build_mesh_emul_pipeline(
         quad_stage: has_quad_stage,
         card_name: std::sync::OnceLock::new(),
     })
+}
+
+/// States the tight legacy reservation once per distinct console mesh
+/// declaration (at most a handful), so the field log shows what the caps were
+/// derived from without a line per `(ms, ps, state)` pipeline permutation.
+fn note_tight_legacy_caps(
+    threads: u32,
+    declared_vertices: u32,
+    declared_primitives: u32,
+    vertices: u32,
+    primitives: u32,
+) {
+    use std::sync::{Mutex, OnceLock};
+    static SAID: OnceLock<Mutex<Vec<(u32, u32, u32)>>> = OnceLock::new();
+    let key = (threads, declared_vertices, declared_primitives);
+    let mut said = SAID
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if said.contains(&key) || said.len() >= 8 {
+        return;
+    }
+    said.push(key);
+    tracing::info!(
+        threads,
+        declared_vertices,
+        declared_primitives,
+        per_group_vertices = vertices,
+        per_group_primitives = primitives,
+        "mesh-emul ring: tight legacy slice caps (emitter write ceiling + slack)"
+    );
 }
 
 /// The host's cached pipeline in `cached` (none: an empty one), as a

@@ -1495,6 +1495,31 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   ⇒ ring wraps twice as often ⇒ flush/barrier/epoch resets double ⇒ the
   512-batch gain erodes in the field; fix gated as
   LARP_MESH_EMU_TIGHT_RESERVE with a wraps/flushes oracle.
+- **E76 — S35 landed: tight ring reservation `C8CEE5AC` as `larp-tight.exe`;
+  police-scene discrimination protocol armed (2026-12-12 ~01:20 TR).**
+  deepseek corrected the finding while fixing it: 256 = D3D12 spec
+  threadgroup maxima, and the 2× bloat is on the VERTEX side only
+  (threads ≤128 guard, lower.rs:6340); the index side's 256 was the
+  shader's own declared ceiling, so tight caps = vertex min(declared,
+  threads)+8, prims declared+8, clamped 256 (mesh_emul.rs:212-231), fed
+  from the console MS stage data through Translated.mesh (pipeline.rs,
+  host.rs:1404-1423 — owner-verified: gate off/semantic/no-data ⇒
+  DEFAULT 256/256 byte-identical). lower.rs UNTOUCHED (read-only).
+  Oracle: startup INFO + per-65536-draw `mesh-emul ring: wraps=W (vertex=
+  index= slots=) flushes=F draws=D (avg X.X draws/flush …)`; A/B success =
+  avg draws/flush up 1.0-1.9×, wraps/1000 down, horizon p99 small win,
+  median no regression; honest null if index=/slots= dominate. Risk tell:
+  missing meshlets/popping + vertex=/index= cause rise ⇒ drop env.
+  Tests larp-gpu 71/71 (3 new incl. caps-cover-write + peek-with-tight)
+  + larp-shader 16/16 + check 0; diff +326/−6 over 4 larp-gpu files, no
+  hunk near draw.rs:2974. Deployed bin\larp-tight.exe (new file),
+  whitelist + LARP_MESH_EMU_TIGHT_RESERVE, A/B vehicle series-s-tight.cmd.
+  Parallel front (owner's instinct, E76b): "looking at police sinks fps"
+  ⇒ 3-run discrimination armed: shadow(far) → night(sun, drops local
+  light shadows incl. cop beacon arrays) → noshadow(1, drops ped sun
+  shadows too); verdict table decides whether the preset flips to sun
+  by day, or a new `sun-noped` policy (drop character casters, keep
+  world) gets invented, or the cost is per-draw overhead (S35's lane).
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed

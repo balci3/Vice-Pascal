@@ -157,6 +157,156 @@ pub(crate) fn memo_enabled() -> bool {
     })
 }
 
+/// `LARP_MESH_EMU_TIGHT_RESERVE`: size a legacy emulated-mesh ring slice by
+/// the emitter's own per-group write ceiling instead of the D3D12 spec maxima
+/// (256 vertices / 256 primitives). Off is today's reservation, byte for byte.
+///
+/// The emitter writes at most `min(declared, threads)` vertices per group
+/// (`lower.rs:2789-2798`) and `mesh_prologue` refuses a group past 128 threads
+/// (`lower.rs:6340`), so no legacy group can write more than 128 vertex slots.
+/// Its legacy index replay appends three index words per exported primitive
+/// (`lower.rs:14960-15048`), and the mesh program's own declared primitive
+/// maximum is the hardware bound on those exports (`lower.rs:6340` refuses one
+/// past 256). Sized by those two numbers, a slice still covers every write the
+/// emitter can prove, and the ring's epoch lasts more draws.
+pub(crate) fn tight_reserve_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = std::env::var("LARP_MESH_EMU_TIGHT_RESERVE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        if on {
+            tracing::info!(
+                "mesh-emul ring: tight reservation on (LARP_MESH_EMU_TIGHT_RESERVE=1; legacy \
+                 slices sized by the emitter's proven per-group write ceiling + one step of \
+                 slack, instead of the 256/256 D3D12 spec maxima)"
+            );
+        } else {
+            tracing::info!(
+                "mesh-emul ring: tight reservation off (legacy slices keep the 256/256 D3D12 \
+                 spec maxima byte for byte; set LARP_MESH_EMU_TIGHT_RESERVE=1 to size them by \
+                 the emitter's proven write ceiling)"
+            );
+        }
+        on
+    })
+}
+
+/// One step of headroom over the proven per-group ceiling, and the D3D12 spec
+/// ceiling the tight value may never exceed (so it never grows today's slice).
+const TIGHT_RESERVE_SLACK: u32 = 8;
+const GROUP_CAP_CEILING: u32 = 256;
+
+/// The legacy (non-semantic) emulation's per-group reservation caps, from the
+/// emitter's own formulas (read only):
+///
+/// - vertices: the emitter writes `min(declared, threads)` slots per group
+///   (`lower.rs:2789-2798`; one lane owns one slot), and it refuses a mesh
+///   program past 128 threads (`lower.rs:6340`), so 128 is the hard ceiling.
+/// - primitives: the legacy index replay appends three words per exported
+///   primitive across the group's lanes (`lower.rs:14960-15048`), so the bound
+///   is the program's own declared maximum (`lower.rs:6340` refuses past 256).
+///
+/// Both add [`TIGHT_RESERVE_SLACK`] and clamp to [`GROUP_CAP_CEILING`]: one
+/// step of headroom, never below the proven write and never above today's.
+pub(crate) fn legacy_group_caps(
+    threads: u32,
+    max_vertices: u32,
+    max_primitives: u32,
+) -> (u32, u32) {
+    let threads = threads.max(1);
+    let vertex_written = max_vertices.max(1).min(threads);
+    let vertices = vertex_written
+        .saturating_add(TIGHT_RESERVE_SLACK)
+        .min(GROUP_CAP_CEILING)
+        .max(1);
+    let primitives = max_primitives
+        .max(1)
+        .saturating_add(TIGHT_RESERVE_SLACK)
+        .min(GROUP_CAP_CEILING);
+    (vertices, primitives)
+}
+
+/// The ring's wraps/flushes/draws oracle (always on: the A/B runs the same
+/// binary with the tight reserve toggled, so both sides must report).
+/// `mesh-emul ring: wraps=W flushes=F draws=D (avg D/F a flush)` tells whether
+/// an epoch lasted longer; the wrap cause says which partition bound it.
+static RING_WRAPS: AtomicU64 = AtomicU64::new(0);
+static RING_WRAP_VERTEX: AtomicU64 = AtomicU64::new(0);
+static RING_WRAP_INDEX: AtomicU64 = AtomicU64::new(0);
+static RING_WRAP_SLOTS: AtomicU64 = AtomicU64::new(0);
+static RING_EPOCHS: AtomicU64 = AtomicU64::new(0);
+static RING_FLUSHES: AtomicU64 = AtomicU64::new(0);
+static RING_DRAWS: AtomicU64 = AtomicU64::new(0);
+static RING_SAID_DRAWS: AtomicU64 = AtomicU64::new(0);
+static RING_SAID_FLUSHES: AtomicU64 = AtomicU64::new(0);
+static RING_SAID_WRAPS: AtomicU64 = AtomicU64::new(0);
+/// Draws per report line: eight memo windows, so a frame's several thousand
+/// draws do not flood the log while a horizon run still shows the trend.
+const RING_REPORT_EVERY: u64 = 65_536;
+
+/// Counts one flushed emulated-mesh batch of `draws` deferred draws.
+pub(crate) fn note_flush(draws: u64) {
+    RING_FLUSHES.fetch_add(1, Ordering::Relaxed);
+    let total = RING_DRAWS.fetch_add(draws, Ordering::Relaxed) + draws;
+    let said = RING_SAID_DRAWS.load(Ordering::Relaxed);
+    if total < said + RING_REPORT_EVERY {
+        return;
+    }
+    if RING_SAID_DRAWS
+        .compare_exchange(said, total, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let flushes = RING_FLUSHES.load(Ordering::Relaxed);
+    let wraps = RING_WRAPS.load(Ordering::Relaxed);
+    let said_flushes = RING_SAID_FLUSHES.swap(flushes, Ordering::Relaxed);
+    let said_wraps = RING_SAID_WRAPS.swap(wraps, Ordering::Relaxed);
+    let window_draws = total - said;
+    let window_flushes = flushes.saturating_sub(said_flushes);
+    let window_wraps = wraps.saturating_sub(said_wraps);
+    let avg = |draws: u64, flushes: u64| {
+        if flushes > 0 {
+            draws as f64 / flushes as f64
+        } else {
+            0.0
+        }
+    };
+    tracing::warn!(
+        "mesh-emul ring: wraps={} (vertex={} index={} slots={}) flushes={} draws={} \
+         (avg {:.1} draws/flush; window {} draws / {} flushes = {:.1}, {} wraps) epochs={} \
+         tight={}",
+        wraps,
+        RING_WRAP_VERTEX.load(Ordering::Relaxed),
+        RING_WRAP_INDEX.load(Ordering::Relaxed),
+        RING_WRAP_SLOTS.load(Ordering::Relaxed),
+        flushes,
+        total,
+        avg(total, flushes),
+        window_draws,
+        window_flushes,
+        avg(window_draws, window_flushes),
+        window_wraps,
+        RING_EPOCHS.load(Ordering::Relaxed),
+        tight_reserve_enabled(),
+    );
+}
+
+/// Counts one ring wrap by the partition(s) that bound it.
+fn note_wrap(vertex: bool, index: bool, slots: bool) {
+    RING_WRAPS.fetch_add(1, Ordering::Relaxed);
+    if vertex {
+        RING_WRAP_VERTEX.fetch_add(1, Ordering::Relaxed);
+    }
+    if index {
+        RING_WRAP_INDEX.fetch_add(1, Ordering::Relaxed);
+    }
+    if slots {
+        RING_WRAP_SLOTS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 static MEMO_HITS: AtomicU64 = AtomicU64::new(0);
 static MEMO_MISSES: AtomicU64 = AtomicU64::new(0);
 /// The totals the previous report line saw, so each line carries its window
@@ -786,7 +936,11 @@ impl MeshEmulRing {
         max_prims: u32,
         stride: u32,
     ) -> MeshSlice {
-        cursor.alloc_direct(
+        // A wrap resets the cursor, so the pre-allocation positions are kept to
+        // classify its cause. The copy is one 24-byte `RingCursor`; the
+        // re-derivation below runs only on a wrap, never on the common path.
+        let before = *cursor;
+        let slice = cursor.alloc_direct(
             self.budget,
             self.vertex_gpu,
             self.index_gpu,
@@ -796,7 +950,17 @@ impl MeshEmulRing {
             max_verts,
             max_prims,
             stride,
-        )
+        );
+        if slice.wrapped {
+            let (vertex_bytes, index_bytes) =
+                direct_sizes(self.budget, groups, max_verts, max_prims, stride);
+            note_wrap(
+                before.vertex + vertex_bytes > self.budget.vertex_bytes,
+                before.index + index_bytes > self.budget.index_bytes,
+                before.slot >= SLOTS,
+            );
+        }
+        slice
     }
 
     /// [`Self::alloc_direct`]'s answer without advancing the cursor (its
@@ -835,6 +999,7 @@ impl MeshEmulRing {
     /// and zeroes all `SLOTS` counter entries with two VRAM-to-VRAM copies and enhanced barriers.
     /// Runs only at list start or when a ring wrap occurs.
     pub(crate) fn record_epoch_reset(&self, list: &HostList) {
+        RING_EPOCHS.fetch_add(1, Ordering::Relaxed);
         let before = [
             BarrierBuffer {
                 sync: [SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING, SYNC_COPY],
@@ -1273,6 +1438,89 @@ mod tests {
             let _ = full.alloc_direct(budget, bv, bi, ba, bc, 1, 1, 1, 4);
         }
         assert!(last.2, "slot exhaustion must be visible to a probe");
+    }
+
+    #[test]
+    fn tight_legacy_caps_cover_the_emitters_proven_write() {
+        // The emitter writes `min(declared, threads)` vertex slots and index
+        // words for the program's declared primitive maximum per group
+        // (lower.rs:2789-2798, 14960-15048), and refuses threads > 128 /
+        // maxima > 256 (lower.rs:6340). The tight caps must never fall below
+        // those writes, never exceed the D3D12 spec ceiling, and never grow
+        // today's 256/256.
+        for threads in [1u32, 8, 32, 64, 96, 128] {
+            for declared in [1u32, 32, 64, 128, 192, 256] {
+                let (vertices, primitives) = legacy_group_caps(threads, declared, declared);
+                let written_vertices = declared.min(threads).max(1);
+                assert!(vertices >= written_vertices, "{threads}/{declared}: {vertices}");
+                assert!(primitives >= declared, "{threads}/{declared}: {primitives}");
+                assert!(vertices <= GROUP_CAP_CEILING && primitives <= GROUP_CAP_CEILING);
+                assert!(vertices <= 128 + TIGHT_RESERVE_SLACK);
+            }
+        }
+        // Field-shaped declarations: 64 threads (skinning meshlets, E39) with
+        // the spec maxima, and a 128-primitive meshlet.
+        assert_eq!(legacy_group_caps(64, 256, 256), (72, 256));
+        assert_eq!(legacy_group_caps(64, 256, 128), (72, 136));
+        assert_eq!(legacy_group_caps(128, 256, 256), (136, 256));
+    }
+
+    #[test]
+    fn tight_caps_raise_the_epochs_group_budget() {
+        let budget = MeshEmulBudget::from_mb(HIGH_VRAM_RING_MB);
+        let draws_until_wrap = |max_verts: u32, max_prims: u32, stride: u32, groups: u32| {
+            let mut cursor = RingCursor::default();
+            let mut draws = 0u32;
+            while !cursor
+                .peek_direct(budget, groups, max_verts, max_prims, stride)
+                .2
+            {
+                let _ = cursor.alloc_direct(budget, 0, 0, 0, 0, groups, max_verts, max_prims, stride);
+                draws += 1;
+                assert!(draws < 100_000, "the ring never wrapped");
+            }
+            draws
+        };
+        // The shipped legacy reservation (256/256) against the tight one for
+        // a 64-thread, 128-primitive meshlet: the slice is ~1.9x smaller, so
+        // an epoch carries ~1.9x as many draws before wrapping.
+        for stride in [32u32, 48, 64] {
+            let before = draws_until_wrap(256, 256, stride, 4);
+            let tight = draws_until_wrap(72, 136, stride, 4);
+            assert!(
+                tight * 10 >= before * 18,
+                "stride {stride}: tight {tight} not >= 1.8x the old {before}"
+            );
+        }
+    }
+
+    #[test]
+    fn peek_matches_alloc_with_tight_caps_and_reports_the_coming_wrap() {
+        let budget = MeshEmulBudget::from_mb(HIGH_VRAM_RING_MB);
+        let mut cursor = RingCursor::default();
+        for _ in 0..3 {
+            let _ = cursor.alloc_direct(budget, 0, 0, 0, 0, 2, 72, 136, 48);
+        }
+        // Same request, peek then alloc: identical capacities and wrap flag.
+        let peeked = cursor.peek_direct(budget, 2, 72, 136, 48);
+        let slice = cursor.alloc_direct(budget, 0, 0, 0, 0, 2, 72, 136, 48);
+        assert_eq!(peeked, (slice.max_verts, slice.max_indices, slice.wrapped));
+        assert!(!slice.wrapped);
+
+        // The epoch's last draw: the non-consuming probe reports the wrap and
+        // the allocation it precedes takes it, so a memo probe never keys on
+        // a slice whose epoch is about to reset.
+        let mut full = RingCursor::default();
+        let mut said = false;
+        for _ in 0..100_000 {
+            said = full.peek_direct(budget, 4, 72, 136, 40).2;
+            if said {
+                break;
+            }
+            let _ = full.alloc_direct(budget, 0, 0, 0, 0, 4, 72, 136, 40);
+        }
+        assert!(said, "the tight slice must wrap within the ring");
+        assert!(full.alloc_direct(budget, 0, 0, 0, 0, 4, 72, 136, 40).wrapped);
     }
 
     #[test]

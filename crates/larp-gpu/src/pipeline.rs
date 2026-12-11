@@ -142,6 +142,10 @@ pub(crate) struct Translated {
     /// A compute program's thread-group size on the console (`numthreads`;
     /// a host group runs one console group, whatever its own size).
     pub(crate) threads: Option<[u32; 3]>,
+    /// A mesh program's console declaration (threads and the maxima it may
+    /// export), when its stage data parses: what the emulation's per-group
+    /// ring reservation is sized by (`crate::mesh_emul::legacy_group_caps`).
+    pub(crate) mesh: Option<larp_shader::native::MeshIo>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
 }
@@ -449,6 +453,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_by_address: false,
         stores_images: false,
         threads: None,
+        mesh: None,
         replaced: false,
     }));
     Some(Arc::new(Shader {
@@ -505,6 +510,10 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
     });
+    let mesh = programs.iter().find_map(|p| match &p.io {
+        larp_shader::native::StageIo::Ms(ms) => Some(ms.clone()),
+        _ => None,
+    });
     let used = programs
         .into_iter()
         .find(|p| {
@@ -515,7 +524,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated { host, used, stores, stores_by_address, stores_images, threads, mesh, replaced: false }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -1153,6 +1162,7 @@ mod tests {
             stores_by_address: false,
             stores_images: false,
             threads: None,
+            mesh: None,
             replaced,
         }
     }
