@@ -1393,6 +1393,31 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   owner swaps the release asset). No Rust changes ⇒ no rebuild, no
   translation-key rotation, exe stays 1018F89C; repo tag v2.12.1 unchanged
   (pkg launcher ships only in the zip, not the repo tree).
+- **E72 — horizon/night penalty attacked: `LARP_SKIP_SHADOW_MESH=sun`
+  (SunNear) policy; build `C5190FCC` (2026-12-11 ~23:00 TR).**
+  Owner's six-view field set proved the view-dependence: up 29 fps /
+  down 15 fps (longest 200 ms) vs forward 8-10 fps / 99-137 ms; indoors
+  corridor 10 fps, kitchen 16; night driving 7-9 fps — GPU 100 % in all,
+  so the delta is visible-scene cost. Forensics on the E69 oracle summary:
+  `skip=far` (KeepNear(2)) KEEPS every local-light shadow array (the
+  128²/256²/768²/1024² square slice textures are cascade idx 0) — exactly
+  the indoors/night weight (lamps, fluorescents, headlights, porch lights).
+  New policy `SunNear(N)` (env `sun`/`sunonly`/`sun=N`): keep ONLY the sun
+  atlas's near slices (first_slice==0 AND sub-rect viewport of the big
+  non-square atlas) and drop everything else, local arrays included;
+  outdoors daylight looks identical to `far`. Impl: draw.rs enum+parse+
+  label (SunNear arm), decision `!(sun_atlas && cascade_idx < keep)`,
+  parse tests extended (sun/SUNONLY/sun=3/sun=0). Legacy untouched: new
+  variant unreachable unless env says sun*. check 0 / larp-gpu 62/62 /
+  build C5190FCC; deployed as bin\larp-pascal.exe (1018F89C preserved in
+  pkg-v212 bin + the shipped zips); test vehicle `series-s-night.cmd`.
+  Expect: corridor/kitchen/night-street the local-shadow mesh draws vanish
+  (oracle summary will show the square slice keys at n/n skipped, sun
+  atlas slices 0-1 at 0/n); night 7-9 fps should climb; visual cost = no
+  indoor contact shadows (flat lighting indoors, by design, rollback =
+  series-s-shadow.cmd). Forward-daylight foliage/pixel cost is NOT touched
+  by this strike — that one needs the CARD_TIMES attribution run
+  (series-s-atif.cmd) or the resolution A/B.
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed

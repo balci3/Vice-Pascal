@@ -572,6 +572,11 @@ pub(crate) enum ShadowMeshPolicy {
     SkipAll,
     /// Keep cascades `0..N` (near, character/vehicle shadows), drop `>= N`.
     KeepNear(u32),
+    /// Keep ONLY the sun atlas's near slices `0..N` (the sub-rect viewports of
+    /// the big non-square cascade atlas) and drop everything else, including
+    /// every local-light shadow array (the small square slice textures that
+    /// cost the indoors/night frames). Outdoors looks like `KeepNear(N)`.
+    SunNear(u32),
 }
 
 impl ShadowMeshPolicy {
@@ -579,6 +584,7 @@ impl ShadowMeshPolicy {
     /// unset/`""`/`0`/`off`/`false`/`none` → [`KeepAll`](Self::KeepAll);
     /// `1`/`all`/`true`/`on` → [`SkipAll`](Self::SkipAll);
     /// `far`/`near`/`smart` → [`KeepNear(2)`](Self::KeepNear);
+    /// `sun`/`sunonly` → [`SunNear(2)`](Self::SunNear), `sun=N` → `SunNear(N)`;
     /// `keep=N`/`near=N` → `KeepNear(N)` (`N=0` → [`SkipAll`](Self::SkipAll));
     /// anything else → `KeepAll`.
     pub(crate) fn parse(raw: &str) -> Self {
@@ -587,6 +593,7 @@ impl ShadowMeshPolicy {
             "" | "0" | "off" | "false" | "none" => Self::KeepAll,
             "1" | "all" | "true" | "on" => Self::SkipAll,
             "far" | "near" | "smart" => Self::KeepNear(2),
+            "sun" | "sunonly" => Self::SunNear(2),
             _ => match v
                 .strip_prefix("keep=")
                 .or_else(|| v.strip_prefix("near="))
@@ -594,7 +601,11 @@ impl ShadowMeshPolicy {
             {
                 Some(0) => Self::SkipAll,
                 Some(n) => Self::KeepNear(n),
-                None => Self::KeepAll,
+                None => match v.strip_prefix("sun=").and_then(|s| s.parse::<u32>().ok()) {
+                    Some(0) => Self::SkipAll,
+                    Some(n) => Self::SunNear(n),
+                    None => Self::KeepAll,
+                },
             },
         }
     }
@@ -605,6 +616,7 @@ impl ShadowMeshPolicy {
             Self::KeepAll => "keep_all".into(),
             Self::SkipAll => "skip_all".into(),
             Self::KeepNear(n) => format!("keep_near({n})").into(),
+            Self::SunNear(n) => format!("sun_near({n})").into(),
         }
     }
 }
@@ -5344,10 +5356,16 @@ impl State {
         } else {
             0
         };
+        // The sun's cascade atlas is the big non-square target whose cascades are
+        // sub-rect viewports (first slice 0); local-light shadow arrays are square
+        // textures the viewport covers whole, or name by an array slice.
+        let sun_atlas = first_slice == 0
+            && (tex_w as f32 > vp.Width + 0.5 || tex_h as f32 > vp.Height + 0.5);
         let skip = match policy {
             ShadowMeshPolicy::KeepAll => false,
             ShadowMeshPolicy::SkipAll => true,
             ShadowMeshPolicy::KeepNear(keep) => cascade_idx >= keep,
+            ShadowMeshPolicy::SunNear(keep) => !(sun_atlas && cascade_idx < keep),
         };
         // One-time diagnostic summary so the run's log can verify the exact
         // cascade layout (one line, after the first 40k shadow-mesh draws).
@@ -8384,7 +8402,7 @@ mod mesh_batch_tests {
 
     #[test]
     fn shadow_mesh_policy_parse() {
-        use ShadowMeshPolicy::{KeepAll, KeepNear, SkipAll};
+        use ShadowMeshPolicy::{KeepAll, KeepNear, SkipAll, SunNear};
         assert_eq!(ShadowMeshPolicy::parse(""), KeepAll);
         assert_eq!(ShadowMeshPolicy::parse("0"), KeepAll);
         assert_eq!(ShadowMeshPolicy::parse("off"), KeepAll);
@@ -8401,6 +8419,11 @@ mod mesh_batch_tests {
         assert_eq!(ShadowMeshPolicy::parse("near=3"), KeepNear(3));
         // `keep=0` is an explicit "drop every cascade" (unlike bare `0`).
         assert_eq!(ShadowMeshPolicy::parse("keep=0"), SkipAll);
+        // `sun` keeps only the sun atlas's near slices, drops local-light arrays.
+        assert_eq!(ShadowMeshPolicy::parse("sun"), SunNear(2));
+        assert_eq!(ShadowMeshPolicy::parse("SUNONLY"), SunNear(2));
+        assert_eq!(ShadowMeshPolicy::parse("sun=3"), SunNear(3));
+        assert_eq!(ShadowMeshPolicy::parse("sun=0"), SkipAll);
         assert_eq!(ShadowMeshPolicy::parse("garbage"), KeepAll);
         assert_eq!(ShadowMeshPolicy::parse("keep=x"), KeepAll);
     }
