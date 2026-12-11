@@ -885,6 +885,31 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   (default toggles) at the officers beat — bodies + textures together
   expected; `series-s-fulllegacy.cmd` should now show bodies too (the bug
   was toggle-independent).
+- **E54 — v2.10 FIELD-VERIFIED: the four-day body-killer is dead; legacy =
+  clean playable modern build, default toggles = new-infra body-path
+  artifacts (new strike S21) (2026-12-11 ~15:30 TR).** Owner ran v2.10 (SHA
+  `624FDCEC`) twice at the officers/coffee-shop beats. (a) `series-s.cmd`
+  (default toggles): bodies drew for the first time since v1.7 — torsos,
+  arms, heads — but surfaces corrupted: checker/triangle mosaic over
+  clothing and the cruiser, needle triangles through the crowd, magenta
+  patches, harsh bloom. Read: those are NEW-INFRA body-path bugs (S2
+  semantic unpack / S1 native-interp / multipass) that were masked for four
+  days because body draws exported nothing and could not corrupt what they
+  never drew. (b) `series-s-fulllegacy.cmd`: CLEAN — three officers by the
+  cruiser with uniforms, badges and patches, the suspect in a hoodie,
+  readable VICE-DADE POLICE lettering, chain-link fence, warm sunset light;
+  coffee-shop interior with the officer's badge/watch/patch, the pink polo
+  with name tag and glasses, framed photos, the Spanish corkboard poster,
+  wood panelling; 21-25 fps, 2270-3291 draws/frame, overlay shows mesh emul
+  ring 160 MB (emulation live). VERDICT: the E53 constant-collision fix IS
+  the body-killer fix (field-confirmed); **v2.10-legacy is the playable
+  modern build** (v1.7 picture quality + census + every retained fix).
+  NEW STRIKE **S21**: default-toggle (new-infra) body-path artifacts —
+  scope the semantic unpack-VS attribute/texture feed and the index/vertex
+  base for body programs; legacy path unaffected (byte-identical to v1.7 by
+  E52's diff). Backlog order: S21, then S18 washed beats, S16, S14, S15,
+  launcher polish. Community: owner cleared to post the evidence pack
+  (screenshots + this ledger); the fix stays local (no push, standing order).
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
