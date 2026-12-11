@@ -6,7 +6,7 @@
 //! mesh shaders allocate 0 bytes here.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -31,6 +31,14 @@ const SLICE_ALIGN_BYTES: u64 = 16;
 const VERTEX_SHARE_NUM: u64 = 4;
 const VERTEX_SHARE_DEN: u64 = 5;
 const SLOTS: u32 = 8192;
+/// Slots one block of the shared epoch owns under
+/// [`epoch_share_enabled`]: a list's typical batch is tens of draws, so one
+/// block (4 KiB of arguments, 1 KiB of counters) is usually a list's whole
+/// reset, and the block pool traverses once every `SLOTS / BLOCK` lists.
+const SHARE_BLOCK_SLOTS: u32 = 64;
+const SHARE_BLOCKS: u32 = SLOTS / SHARE_BLOCK_SLOTS;
+const SHARE_BLOCK_ARGS_BYTES: u64 = SHARE_BLOCK_SLOTS as u64 * DRAW_ARGS_STRIDE_BYTES;
+const SHARE_BLOCK_COUNTERS_BYTES: u64 = SHARE_BLOCK_SLOTS as u64 * COUNTERS_STRIDE_BYTES;
 /// One argument set per ring slot: the title's `D3D12_DRAW_ARGUMENTS`
 /// (`0..16`) or the legacy indexed replay's `D3D12_DRAW_INDEXED_ARGUMENTS`
 /// (`0..20`), then the optional compaction pass's own indexed arguments at
@@ -112,6 +120,60 @@ pub(crate) fn compact_policy() -> CompactPolicy {
 
 pub(crate) fn compact_enabled() -> bool {
     compact_policy() == CompactPolicy::On
+}
+
+/// `LARP_MESH_EMU_EPOCH_SHARE`: share the args/counters epoch across the
+/// title's lists instead of zeroing all `SLOTS` entries once per list. Off is
+/// today's behaviour byte for byte (`record_epoch_reset` at every list start).
+///
+/// On, the epoch's slot space is a process-wide pool of [`SHARE_BLOCK_SLOTS`]
+/// slot blocks: a block is owned by one recording until it is used up, and
+/// the owner records a *targeted* reset of that block (its 4 KiB of arguments
+/// and 1 KiB of counters, four narrow buffer barriers) before its first
+/// compute writes it. A list that starts after another began its own block
+/// therefore never writes a slot whose previous owner's reset could land
+/// between its compute and its replay: every list carries the reset of every
+/// slot it uses, so the order the lists are submitted in cannot lose a draw
+/// (`experiments`, `epoch_share_*`). The 640 KiB full-range copy and the four
+/// full-range args/counters barriers a list used to record are gone; only the
+/// vertex/index transitions remain (they were per batch before and after too).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EpochShare {
+    Off,
+    On,
+}
+
+pub(crate) fn epoch_share_for(value: Option<&str>) -> EpochShare {
+    match value.map(str::trim) {
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true") => EpochShare::On,
+        _ => EpochShare::Off,
+    }
+}
+
+pub(crate) fn epoch_share_enabled() -> bool {
+    static POLICY: OnceLock<EpochShare> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let policy = epoch_share_for(std::env::var("LARP_MESH_EMU_EPOCH_SHARE").ok().as_deref());
+        match policy {
+            EpochShare::On => tracing::info!(
+                "mesh-emul epoch: shared (LARP_MESH_EMU_EPOCH_SHARE=1; the args/counters epoch is \
+                 a process-wide {}-slot block pool: one targeted {}+{} byte reset per {}-slot \
+                 block a list owns, instead of the 640 KiB full-range copy and four full-range \
+                 barriers per list; the vertex/index transitions are the review path's)",
+                SLOTS,
+                SHARE_BLOCK_SLOTS as u64 * DRAW_ARGS_STRIDE_BYTES,
+                SHARE_BLOCK_SLOTS as u64 * COUNTERS_STRIDE_BYTES,
+                SHARE_BLOCK_SLOTS,
+            ),
+            EpochShare::Off => tracing::info!(
+                "mesh-emul epoch: per list (byte for byte; the args/counters ring is re-zeroed \
+                 once per title list; set LARP_MESH_EMU_EPOCH_SHARE=1 to share it as \
+                 {}-slot blocks)",
+                SHARE_BLOCK_SLOTS,
+            ),
+        }
+        policy
+    }) == EpochShare::On
 }
 
 /// `LARP_MESH_EMU_MEMO` policy: the within-batch memo of an emulated mesh
@@ -241,6 +303,18 @@ static RING_DRAWS: AtomicU64 = AtomicU64::new(0);
 static RING_SAID_DRAWS: AtomicU64 = AtomicU64::new(0);
 static RING_SAID_FLUSHES: AtomicU64 = AtomicU64::new(0);
 static RING_SAID_WRAPS: AtomicU64 = AtomicU64::new(0);
+/// The epoch-share oracle ([`epoch_share_enabled`]): `RING_EPOCHS` counts the
+/// args namespace's epochs in both paths (one per list when off, one per block
+/// pool traversal when on), and the rest count the targeted resets and the
+/// bytes and barrier records the ring's epoch machinery spent (in both paths,
+/// so an A/B on the same binary compares them).
+static RING_BLOCK_RESETS: AtomicU64 = AtomicU64::new(0);
+static RING_RESET_COPY_BYTES: AtomicU64 = AtomicU64::new(0);
+static RING_RESET_BARRIERS: AtomicU64 = AtomicU64::new(0);
+static RING_SAID_EPOCHS: AtomicU64 = AtomicU64::new(0);
+static RING_SAID_BLOCK_RESETS: AtomicU64 = AtomicU64::new(0);
+static RING_SAID_COPY_BYTES: AtomicU64 = AtomicU64::new(0);
+static RING_SAID_BARRIERS: AtomicU64 = AtomicU64::new(0);
 /// Draws per report line: eight memo windows, so a frame's several thousand
 /// draws do not flood the log while a horizon run still shows the trend.
 const RING_REPORT_EVERY: u64 = 65_536;
@@ -266,6 +340,20 @@ pub(crate) fn note_flush(draws: u64) {
     let window_draws = total - said;
     let window_flushes = flushes.saturating_sub(said_flushes);
     let window_wraps = wraps.saturating_sub(said_wraps);
+    // The epoch-share windows: the args namespace's epochs (`epochs`), the
+    // targeted block resets (`blockresets`), and what the epoch machinery
+    // copied (`copy_kb`) and recorded (`barriers`), per window.
+    let epochs = RING_EPOCHS.load(Ordering::Relaxed);
+    let block_resets = RING_BLOCK_RESETS.load(Ordering::Relaxed);
+    let copy_bytes = RING_RESET_COPY_BYTES.load(Ordering::Relaxed);
+    let barriers = RING_RESET_BARRIERS.load(Ordering::Relaxed);
+    let window_epochs = epochs.saturating_sub(RING_SAID_EPOCHS.swap(epochs, Ordering::Relaxed));
+    let window_block_resets =
+        block_resets.saturating_sub(RING_SAID_BLOCK_RESETS.swap(block_resets, Ordering::Relaxed));
+    let window_copy_kb = copy_bytes.saturating_sub(RING_SAID_COPY_BYTES.swap(copy_bytes, Ordering::Relaxed))
+        / 1024;
+    let window_barriers =
+        barriers.saturating_sub(RING_SAID_BARRIERS.swap(barriers, Ordering::Relaxed));
     let avg = |draws: u64, flushes: u64| {
         if flushes > 0 {
             draws as f64 / flushes as f64
@@ -276,7 +364,7 @@ pub(crate) fn note_flush(draws: u64) {
     tracing::warn!(
         "mesh-emul ring: wraps={} (vertex={} index={} slots={}) flushes={} draws={} \
          (avg {:.1} draws/flush; window {} draws / {} flushes = {:.1}, {} wraps) epochs={} \
-         tight={}",
+         shared={} (window epochs={} blockresets={} copy_kb={} barriers={}) tight={}",
         wraps,
         RING_WRAP_VERTEX.load(Ordering::Relaxed),
         RING_WRAP_INDEX.load(Ordering::Relaxed),
@@ -288,7 +376,12 @@ pub(crate) fn note_flush(draws: u64) {
         window_flushes,
         avg(window_draws, window_flushes),
         window_wraps,
-        RING_EPOCHS.load(Ordering::Relaxed),
+        epochs,
+        epoch_share_enabled(),
+        window_epochs,
+        window_block_resets,
+        window_copy_kb,
+        window_barriers,
         tight_reserve_enabled(),
     );
 }
@@ -728,6 +821,95 @@ pub(crate) struct MeshSlice {
     pub(crate) max_verts: u32,
     pub(crate) max_indices: u32,
     pub(crate) wrapped: bool,
+    /// The shared epoch's block this slice's slot belongs to
+    /// ([`epoch_share_enabled`]; 0 in the per-list path).
+    pub(crate) block: u32,
+    /// This slice is the first the recording takes from `block`: the block's
+    /// arguments and counters need the targeted reset before the compute.
+    pub(crate) fresh_block: bool,
+    /// The block pool traversed to a new epoch when `block` was taken.
+    pub(crate) epoch_wrapped: bool,
+}
+
+/// The block a recording currently owns under [`epoch_share_enabled`], and
+/// how many of its slots it has taken. Owned by one [`crate::draw::State`] for
+/// one recording; a block is never handed out twice before the pool traverses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ShareBlock {
+    pub(crate) block: u32,
+    pub(crate) used: u32,
+}
+
+/// The process-wide owner of the shared epoch's slot blocks: hands every block
+/// of `SLOTS` out once per traversal, then starts the next traversal (the
+/// oracle's `slotepochs`, ~1-2 a frame) and hands block 0 out again. A block
+/// is reset by whoever takes it, so a reuse can never lose another list's
+/// args: every list carries its own reset inside its own command list, and
+/// command lists do not interleave on a queue.
+#[derive(Debug, Default)]
+pub(crate) struct EpochBlocks {
+    next: AtomicU32,
+    epoch: AtomicU64,
+}
+
+impl EpochBlocks {
+    /// Takes the next block: `(block, traversed)`, `traversed` when this take
+    /// started a new traversal.
+    pub(crate) fn take(&self) -> (u32, bool) {
+        loop {
+            let n = self.next.load(Ordering::Acquire);
+            if n < SHARE_BLOCKS {
+                if self
+                    .next
+                    .compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return (n, false);
+                }
+            } else if self
+                .next
+                .compare_exchange_weak(n, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                // This take owns block 0 of the next traversal; `next` is 1 so
+                // no second thread can be handed the same block.
+                self.epoch.fetch_add(1, Ordering::AcqRel);
+                return (0, true);
+            }
+        }
+    }
+
+    /// Traversals the pool has started (the oracle's `slotepochs`
+    /// reports the same count through `RING_SLOT_EPOCHS`).
+    #[cfg(test)]
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// The slot one draw of the recording `share` takes: `(slot, block,
+    /// fresh, traversed)`. `fresh` is true for the first slot of a block this
+    /// call acquired — the draw that must record the block's targeted reset;
+    /// `traversed` is true when the take started a new traversal. A recording
+    /// never takes a block another recording holds, and a block it abandoned
+    /// is only taken again after the pool traversed (and is reset then).
+    pub(crate) fn slot(&self, share: &mut Option<ShareBlock>) -> (u32, u32, bool, bool) {
+        if let Some(sb) = share
+            && sb.used < SHARE_BLOCK_SLOTS
+        {
+            let slot = sb.block * SHARE_BLOCK_SLOTS + sb.used;
+            sb.used += 1;
+            let block = sb.block;
+            return (slot, block, false, false);
+        }
+        let (block, traversed) = self.take();
+        *share = Some(ShareBlock { block, used: 1 });
+        if traversed {
+            // A traversal is one epoch of the args namespace here, the same
+            // quantity the per-list path counts once per list (`epochs`).
+            RING_EPOCHS.fetch_add(1, Ordering::Relaxed);
+        }
+        (block * SHARE_BLOCK_SLOTS, block, true, traversed)
+    }
 }
 
 /// Bump-allocation cursors inside the unified ring.
@@ -781,13 +963,17 @@ impl RingCursor {
         max_verts_per_group: u32,
         max_prims_per_group: u32,
         stride: u32,
+        shared: bool,
     ) -> (u32, u32, bool) {
         let stride = stride.max(4);
         let (vertex_bytes, index_bytes) =
             direct_sizes(budget, groups, max_verts_per_group, max_prims_per_group, stride);
+        // Under the shared epoch the slot comes from the process-wide block
+        // pool, not from this cursor: only the vertex/index partitions can
+        // recycle a slice, so the probe reports only their wrap.
         let wrapped = self.vertex + vertex_bytes > budget.vertex_bytes
             || self.index + index_bytes > budget.index_bytes
-            || self.slot >= SLOTS;
+            || (!shared && self.slot >= SLOTS);
         (
             (vertex_bytes / u64::from(stride)).min(u64::from(u32::MAX)) as u32,
             (index_bytes / 4).min(u64::from(u32::MAX)) as u32,
@@ -795,6 +981,7 @@ impl RingCursor {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn alloc_direct(
         &mut self,
         budget: MeshEmulBudget,
@@ -806,6 +993,7 @@ impl RingCursor {
         max_verts_per_group: u32,
         max_prims_per_group: u32,
         stride: u32,
+        shared_slot: Option<u32>,
     ) -> MeshSlice {
         let stride = stride.max(4);
         let (vertex_bytes, index_bytes) = direct_sizes(
@@ -818,7 +1006,7 @@ impl RingCursor {
 
         let wrapped = self.vertex + vertex_bytes > budget.vertex_bytes
             || self.index + index_bytes > budget.index_bytes
-            || self.slot >= SLOTS;
+            || (shared_slot.is_none() && self.slot >= SLOTS);
         if wrapped {
             self.vertex = 0;
             self.index = 0;
@@ -827,11 +1015,20 @@ impl RingCursor {
 
         let v_off = self.vertex;
         let i_off = self.index;
-        let slot = self.slot;
+        // The shared epoch's slot is chosen by the process-wide block pool
+        // (`MeshEmulRing::next_shared_slot`): this cursor only bumps the
+        // per-list slot in the byte-for-byte per-list path.
+        let slot = match shared_slot {
+            Some(slot) => slot,
+            None => {
+                let slot = self.slot;
+                self.slot += 1;
+                slot
+            }
+        };
 
         self.vertex += vertex_bytes;
         self.index += index_bytes;
-        self.slot += 1;
 
         let args_offset = u64::from(slot) * DRAW_ARGS_STRIDE_BYTES;
         let counters_offset = u64::from(slot) * COUNTERS_STRIDE_BYTES;
@@ -848,6 +1045,9 @@ impl RingCursor {
             max_verts,
             max_indices,
             wrapped,
+            block: shared_slot.map_or(0, |slot| slot / SHARE_BLOCK_SLOTS),
+            fresh_block: false,
+            epoch_wrapped: false,
         }
     }
 
@@ -866,6 +1066,9 @@ pub(crate) struct MeshEmulRing {
     args_gpu: u64,
     counters_gpu: u64,
     budget: MeshEmulBudget,
+    /// The shared epoch's slot-block pool ([`epoch_share_enabled`]). Unused
+    /// (and never taken from) while the gate is off.
+    blocks: EpochBlocks,
 }
 
 // SAFETY: D3D12 resource interfaces are free-threaded; all fields are immutable after init.
@@ -907,8 +1110,9 @@ impl MeshEmulRing {
                 "mesh emulation: unified sub-allocated VRAM ring allocated"
             );
             // State the compaction policy once per run (opt-in, NVIDIA-only,
-            // legacy replay whenever it is not taken).
+            // legacy replay whenever it is not taken), and the epoch policy.
             let _ = compact_policy();
+            let _ = epoch_share_enabled();
             Some(Self {
                 vertex_uav,
                 index_uav,
@@ -921,16 +1125,20 @@ impl MeshEmulRing {
                 args_gpu,
                 counters_gpu,
                 budget,
+                blocks: EpochBlocks::default(),
             })
         })
         .as_ref()
     }
 
     /// Bump-allocates a 16-byte-aligned disjoint slice for a direct mesh dispatch
-    /// using the command list's private [`RingCursor`].
+    /// using the command list's private [`RingCursor`]. With
+    /// [`epoch_share_enabled`], the slice's slot comes from the process-wide
+    /// block pool (`share`) instead of the cursor's per-list slot.
     pub(crate) fn alloc_direct(
         &self,
         cursor: &mut RingCursor,
+        share: &mut Option<ShareBlock>,
         groups: u32,
         max_verts: u32,
         max_prims: u32,
@@ -940,6 +1148,7 @@ impl MeshEmulRing {
         // classify its cause. The copy is one 24-byte `RingCursor`; the
         // re-derivation below runs only on a wrap, never on the common path.
         let before = *cursor;
+        let shared = epoch_share_enabled().then(|| self.next_shared_slot(share));
         let slice = cursor.alloc_direct(
             self.budget,
             self.vertex_gpu,
@@ -950,17 +1159,33 @@ impl MeshEmulRing {
             max_verts,
             max_prims,
             stride,
+            shared.map(|(slot, ..)| slot),
         );
+        let mut slice = slice;
+        if let Some((_, block, fresh, traversed)) = shared {
+            slice.block = block;
+            slice.fresh_block = fresh;
+            slice.epoch_wrapped = traversed;
+        }
         if slice.wrapped {
             let (vertex_bytes, index_bytes) =
                 direct_sizes(self.budget, groups, max_verts, max_prims, stride);
             note_wrap(
                 before.vertex + vertex_bytes > self.budget.vertex_bytes,
                 before.index + index_bytes > self.budget.index_bytes,
-                before.slot >= SLOTS,
+                !epoch_share_enabled() && before.slot >= SLOTS,
             );
         }
         slice
+    }
+
+    /// The slot this draw takes from the shared block pool (the recording's
+    /// `share`): `(slot, block, fresh, traversed)`. `fresh` is true for the
+    /// first slot of a block this take acquired — the draw that must record
+    /// the block's targeted reset; `traversed` is true when the take started a
+    /// new pool traversal (the oracle's `slotepochs`).
+    fn next_shared_slot(&self, share: &mut Option<ShareBlock>) -> (u32, u32, bool, bool) {
+        self.blocks.slot(share)
     }
 
     /// [`Self::alloc_direct`]'s answer without advancing the cursor (its
@@ -973,7 +1198,14 @@ impl MeshEmulRing {
         max_prims: u32,
         stride: u32,
     ) -> (u32, u32, bool) {
-        cursor.peek_direct(self.budget, groups, max_verts, max_prims, stride)
+        cursor.peek_direct(
+            self.budget,
+            groups,
+            max_verts,
+            max_prims,
+            stride,
+            epoch_share_enabled(),
+        )
     }
 
     pub(crate) fn args_uav(&self) -> &ID3D12Resource {
@@ -995,11 +1227,128 @@ impl MeshEmulRing {
         }
     }
 
+    /// Resets the `SHARE_BLOCK_SLOTS`-slot block `block` under
+    /// [`epoch_share_enabled`]: seeds its arguments (`InstanceCount = 1`,
+    /// `IndexCount = 0`) and zeroes its counters with two *targeted* copies
+    /// (4 KiB + 1 KiB) and four narrow buffer barriers, whose sync scope is
+    /// the block alone — no list's draws or computes elsewhere in the ring
+    /// are waited for. The recording that owns the block records this ahead of
+    /// its first compute into it, so a block the pool hands out again is
+    /// re-zeroed inside the new owner's own list: command lists do not
+    /// interleave, so no order of submissions can lose a draw.
+    ///
+    /// `args_read` says the arguments were last left as indirect input (the
+    /// previous batch's replays, or the previous list's) rather than as this
+    /// batch's UAV writes, so the barrier names the accesses it really has.
+    pub(crate) fn record_block_reset(&self, list: &HostList, block: u32, args_read: bool) {
+        let args_offset = u64::from(block) * SHARE_BLOCK_ARGS_BYTES;
+        let counters_offset = u64::from(block) * SHARE_BLOCK_COUNTERS_BYTES;
+        let args_sync = if args_read {
+            SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING
+        } else {
+            SYNC_COMPUTE_SHADING
+        };
+        let args_access = if args_read {
+            ACCESS_INDIRECT_ARGUMENT | ACCESS_UNORDERED_ACCESS
+        } else {
+            ACCESS_UNORDERED_ACCESS
+        };
+        let before = [
+            BarrierBuffer {
+                sync: [args_sync, SYNC_COPY],
+                access: [args_access, ACCESS_COPY_DEST],
+                resource: self.args_uav.as_raw() as usize,
+                offset: args_offset,
+                size: SHARE_BLOCK_ARGS_BYTES,
+            },
+            BarrierBuffer {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST],
+                resource: self.counters_uav.as_raw() as usize,
+                offset: counters_offset,
+                size: SHARE_BLOCK_COUNTERS_BYTES,
+            },
+        ];
+        crate::barriers::buffers(list, &before, "mesh-emul block-before");
+
+        // SAFETY: `list` is an open graphics command list, the block's range is
+        // inside both live templates and both live ring buffers, and the copy
+        // sizes are multiples of 4.
+        unsafe {
+            list.list.CopyBufferRegion(
+                &self.args_uav,
+                args_offset,
+                &self.args_reset_src,
+                args_offset,
+                SHARE_BLOCK_ARGS_BYTES,
+            );
+            list.list.CopyBufferRegion(
+                &self.counters_uav,
+                counters_offset,
+                &self.counters_reset_src,
+                counters_offset,
+                SHARE_BLOCK_COUNTERS_BYTES,
+            );
+        }
+
+        let after = [
+            BarrierBuffer {
+                sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
+                resource: self.args_uav.as_raw() as usize,
+                offset: args_offset,
+                size: SHARE_BLOCK_ARGS_BYTES,
+            },
+            BarrierBuffer {
+                sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
+                resource: self.counters_uav.as_raw() as usize,
+                offset: counters_offset,
+                size: SHARE_BLOCK_COUNTERS_BYTES,
+            },
+        ];
+        crate::barriers::buffers(list, &after, "mesh-emul block-after");
+        RING_BLOCK_RESETS.fetch_add(1, Ordering::Relaxed);
+        RING_RESET_COPY_BYTES.fetch_add(
+            SHARE_BLOCK_ARGS_BYTES + SHARE_BLOCK_COUNTERS_BYTES,
+            Ordering::Relaxed,
+        );
+        RING_RESET_BARRIERS.fetch_add(4, Ordering::Relaxed);
+    }
+
+    /// The vertex/index half of a list's first write under
+    /// [`epoch_share_enabled`]: the previous list's batch left both partitions
+    /// as graphics reads, and this list's compute writes them. The arguments'
+    /// half is the owning block's targeted reset ([`Self::record_block_reset`]).
+    pub(crate) fn barrier_share_head(&self, list: &HostList) {
+        let barriers = [
+            BarrierBuffer {
+                sync: [SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+                resource: self.vertex_uav.as_raw() as usize,
+                offset: 0,
+                size: u64::MAX,
+            },
+            BarrierBuffer {
+                sync: [SYNC_INDEX_INPUT | SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_INDEX_BUFFER | ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+                resource: self.index_uav.as_raw() as usize,
+                offset: 0,
+                size: u64::MAX,
+            },
+        ];
+        crate::barriers::buffers(list, &barriers, "mesh-emul share-head");
+        RING_RESET_BARRIERS.fetch_add(2, Ordering::Relaxed);
+    }
+
     /// Bulk-resets all `SLOTS` indirect-draw argument entries (`InstanceCount = 1, IndexCount = 0`)
     /// and zeroes all `SLOTS` counter entries with two VRAM-to-VRAM copies and enhanced barriers.
     /// Runs only at list start or when a ring wrap occurs.
     pub(crate) fn record_epoch_reset(&self, list: &HostList) {
         RING_EPOCHS.fetch_add(1, Ordering::Relaxed);
+        RING_RESET_COPY_BYTES
+            .fetch_add(self.budget.args_bytes + self.budget.counters_bytes, Ordering::Relaxed);
+        RING_RESET_BARRIERS.fetch_add(6, Ordering::Relaxed);
         let before = [
             BarrierBuffer {
                 sync: [SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING, SYNC_COPY],
@@ -1096,6 +1445,7 @@ impl MeshEmulRing {
             },
         ];
         crate::barriers::buffers(list, &barriers, "mesh-emul batch-resume");
+        RING_RESET_BARRIERS.fetch_add(barriers.len() as u64, Ordering::Relaxed);
     }
 
     /// Single batch barrier after N compute dispatches, before N indexed indirect draws.
@@ -1124,6 +1474,7 @@ impl MeshEmulRing {
             },
         ];
         crate::barriers::buffers(list, &barriers, "mesh-emul batch-after");
+        RING_RESET_BARRIERS.fetch_add(barriers.len() as u64, Ordering::Relaxed);
     }
 
     /// The barrier before a batch's compaction dispatches: the mesh compute's
@@ -1374,7 +1725,7 @@ mod tests {
         let mut cursor = RingCursor::default();
         let (bv, bi, ba, bc) = (0x1000_0000, 0x2000_0000, 0x3000_0000, 0x4000_0000);
 
-        let s1 = cursor.alloc_direct(budget, bv, bi, ba, bc, 2, 256, 256, 20);
+        let s1 = cursor.alloc_direct(budget, bv, bi, ba, bc, 2, 256, 256, 20, None);
         assert!(!s1.wrapped);
         assert_eq!(s1.vertex_gpu % 16, 0);
         assert_eq!(s1.index_gpu % 16, 0);
@@ -1382,7 +1733,7 @@ mod tests {
         assert_eq!(s1.counters_gpu % 16, 0);
         assert_eq!(s1.args_offset, 0);
 
-        let s2 = cursor.alloc_direct(budget, bv, bi, ba, bc, 3, 256, 256, 20);
+        let s2 = cursor.alloc_direct(budget, bv, bi, ba, bc, 3, 256, 256, 20, None);
         assert!(!s2.wrapped);
         assert!(s2.vertex_gpu >= s1.vertex_gpu + u64::from(s1.max_verts) * 20);
         assert!(s2.index_gpu >= s1.index_gpu + u64::from(s1.index_bytes));
@@ -1391,7 +1742,7 @@ mod tests {
         assert_eq!(s2.index_gpu % 16, 0);
 
         // Oversized direct draw clamps to ring capacity and triggers wrap.
-        let huge = cursor.alloc_direct(budget, bv, bi, ba, bc, 65_535, 256, 256, 64);
+        let huge = cursor.alloc_direct(budget, bv, bi, ba, bc, 65_535, 256, 256, 64, None);
         assert!(huge.wrapped);
         assert_eq!(huge.vertex_gpu, bv);
         assert_eq!(huge.index_gpu, bi);
@@ -1399,7 +1750,7 @@ mod tests {
         assert_eq!(huge.args_offset, 0);
 
         // Next draw after full-ring consumption must also wrap.
-        let after_huge = cursor.alloc_direct(budget, bv, bi, ba, bc, 1, 64, 64, 16);
+        let after_huge = cursor.alloc_direct(budget, bv, bi, ba, bc, 1, 64, 64, 16, None);
         assert!(after_huge.wrapped);
         assert_eq!(after_huge.vertex_gpu, bv);
         assert_eq!(after_huge.args_offset, 0);
@@ -1414,12 +1765,12 @@ mod tests {
         // A probe leaves the cursor where it was: the allocation it precedes
         // still gets the same offsets, capacities and slot.
         let before = cursor;
-        let peeked = cursor.peek_direct(budget, 3, 64, 32, 20);
+        let peeked = cursor.peek_direct(budget, 3, 64, 32, 20, false);
         assert_eq!(cursor.vertex, before.vertex);
         assert_eq!(cursor.index, before.index);
         assert_eq!(cursor.slot, before.slot);
 
-        let s = cursor.alloc_direct(budget, bv, bi, ba, bc, 3, 64, 32, 20);
+        let s = cursor.alloc_direct(budget, bv, bi, ba, bc, 3, 64, 32, 20, None);
         assert_eq!(peeked, (s.max_verts, s.max_indices, s.wrapped));
         assert!(!s.wrapped);
         assert_eq!(s.args_offset, 0);
@@ -1430,12 +1781,12 @@ mod tests {
         let mut full = RingCursor::default();
         let mut last = (0, 0, false);
         for _ in 0..=SLOTS {
-            let (mv, mi, wrapped) = full.peek_direct(budget, 1, 1, 1, 4);
+            let (mv, mi, wrapped) = full.peek_direct(budget, 1, 1, 1, 4, false);
             last = (mv, mi, wrapped);
             if wrapped {
                 break;
             }
-            let _ = full.alloc_direct(budget, bv, bi, ba, bc, 1, 1, 1, 4);
+            let _ = full.alloc_direct(budget, bv, bi, ba, bc, 1, 1, 1, 4, None);
         }
         assert!(last.2, "slot exhaustion must be visible to a probe");
     }
@@ -1472,10 +1823,10 @@ mod tests {
             let mut cursor = RingCursor::default();
             let mut draws = 0u32;
             while !cursor
-                .peek_direct(budget, groups, max_verts, max_prims, stride)
+                .peek_direct(budget, groups, max_verts, max_prims, stride, false)
                 .2
             {
-                let _ = cursor.alloc_direct(budget, 0, 0, 0, 0, groups, max_verts, max_prims, stride);
+                let _ = cursor.alloc_direct(budget, 0, 0, 0, 0, groups, max_verts, max_prims, stride, None);
                 draws += 1;
                 assert!(draws < 100_000, "the ring never wrapped");
             }
@@ -1499,11 +1850,11 @@ mod tests {
         let budget = MeshEmulBudget::from_mb(HIGH_VRAM_RING_MB);
         let mut cursor = RingCursor::default();
         for _ in 0..3 {
-            let _ = cursor.alloc_direct(budget, 0, 0, 0, 0, 2, 72, 136, 48);
+            let _ = cursor.alloc_direct(budget, 0, 0, 0, 0, 2, 72, 136, 48, None);
         }
         // Same request, peek then alloc: identical capacities and wrap flag.
-        let peeked = cursor.peek_direct(budget, 2, 72, 136, 48);
-        let slice = cursor.alloc_direct(budget, 0, 0, 0, 0, 2, 72, 136, 48);
+        let peeked = cursor.peek_direct(budget, 2, 72, 136, 48, false);
+        let slice = cursor.alloc_direct(budget, 0, 0, 0, 0, 2, 72, 136, 48, None);
         assert_eq!(peeked, (slice.max_verts, slice.max_indices, slice.wrapped));
         assert!(!slice.wrapped);
 
@@ -1513,14 +1864,14 @@ mod tests {
         let mut full = RingCursor::default();
         let mut said = false;
         for _ in 0..100_000 {
-            said = full.peek_direct(budget, 4, 72, 136, 40).2;
+            said = full.peek_direct(budget, 4, 72, 136, 40, false).2;
             if said {
                 break;
             }
-            let _ = full.alloc_direct(budget, 0, 0, 0, 0, 4, 72, 136, 40);
+            let _ = full.alloc_direct(budget, 0, 0, 0, 0, 4, 72, 136, 40, None);
         }
         assert!(said, "the tight slice must wrap within the ring");
-        assert!(full.alloc_direct(budget, 0, 0, 0, 0, 4, 72, 136, 40).wrapped);
+        assert!(full.alloc_direct(budget, 0, 0, 0, 0, 4, 72, 136, 40, None).wrapped);
     }
 
     #[test]
@@ -1530,11 +1881,11 @@ mod tests {
         let (bv, bi, ba, bc) = (0x1000_0000, 0x2000_0000, 0x3000_0000, 0x4000_0000);
 
         for i in 0..SLOTS {
-            let s = cursor.alloc_direct(budget, bv, bi, ba, bc, 1, 1, 1, 4);
+            let s = cursor.alloc_direct(budget, bv, bi, ba, bc, 1, 1, 1, 4, None);
             assert!(!s.wrapped, "unexpected wrap at slot {i}");
             assert_eq!(s.args_offset, u64::from(i) * DRAW_ARGS_STRIDE_BYTES);
         }
-        let wrapped = cursor.alloc_direct(budget, bv, bi, ba, bc, 1, 1, 1, 4);
+        let wrapped = cursor.alloc_direct(budget, bv, bi, ba, bc, 1, 1, 1, 4, None);
         assert!(wrapped.wrapped);
         assert_eq!(wrapped.args_offset, 0);
     }
@@ -1552,7 +1903,7 @@ mod tests {
         let mut last_args = None;
         let mut wrapped_at = None;
         for i in 0..SLOTS + 1 {
-            let s = cursor.alloc_direct(budget, bv, bi, ba, bc, groups, 256, 256, 32);
+            let s = cursor.alloc_direct(budget, bv, bi, ba, bc, groups, 256, 256, 32, None);
             if i > 0 && s.wrapped {
                 wrapped_at = Some(i);
                 break;
@@ -1566,6 +1917,101 @@ mod tests {
         // A bounded slice is a fraction of the ring, so several draws fit
         // before the wrap that starts a new epoch.
         assert!(wrapped_at.is_some_and(|w| w > 1), "expected batching, got {wrapped_at:?}");
+    }
+
+    #[test]
+    fn epoch_share_gate_is_off_unless_opted_in() {
+        assert_eq!(epoch_share_for(None), EpochShare::Off);
+        assert_eq!(epoch_share_for(Some("")), EpochShare::Off);
+        assert_eq!(epoch_share_for(Some("0")), EpochShare::Off);
+        assert_eq!(epoch_share_for(Some("off")), EpochShare::Off);
+        assert_eq!(epoch_share_for(Some("1")), EpochShare::On);
+        assert_eq!(epoch_share_for(Some(" true ")), EpochShare::On);
+        assert_eq!(epoch_share_for(Some("ON")), EpochShare::On);
+    }
+
+    #[test]
+    fn shared_blocks_are_owned_once_per_traversal_and_reused_after_a_reset() {
+        let blocks = EpochBlocks::default();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..SHARE_BLOCKS {
+            let (block, traversed) = blocks.take();
+            assert!(!traversed, "no block is reused inside one traversal");
+            assert!(seen.insert(block), "block {block} handed out twice");
+            assert!(block < SHARE_BLOCKS);
+        }
+        assert_eq!(blocks.epoch(), 0);
+        // The next take starts a traversal: the same block 0 comes back, and
+        // whoever takes it records its reset (record_block_reset) in its own
+        // list before its compute, so the reuse cannot reach a pending replay.
+        assert_eq!(blocks.take(), (0, true));
+        assert_eq!(blocks.epoch(), 1);
+        let mut next = None;
+        assert_eq!(blocks.slot(&mut next), (SHARE_BLOCK_SLOTS, 1, true, false));
+    }
+
+    #[test]
+    fn shared_slices_carry_a_fresh_block_reset_and_a_new_list_gets_its_own_block() {
+        let blocks = EpochBlocks::default();
+        let mut share = None;
+        for draw in 0..SHARE_BLOCK_SLOTS * 2 + 3 {
+            let (slot, block, fresh, traversed) = blocks.slot(&mut share);
+            assert_eq!(fresh, draw % SHARE_BLOCK_SLOTS == 0, "draw {draw}");
+            assert_eq!(slot, block * SHARE_BLOCK_SLOTS + draw % SHARE_BLOCK_SLOTS);
+            assert_eq!(block, draw / SHARE_BLOCK_SLOTS);
+            assert!(!traversed);
+        }
+        assert_eq!(blocks.epoch(), 0);
+        // A new recording (a new title list) takes a block of its own: its
+        // first draw is fresh, so that list carries the reset of every slot it
+        // uses and the previous list's args are never touched by it.
+        let mut other = None;
+        let (_, block, fresh, _) = blocks.slot(&mut other);
+        assert!(fresh);
+        assert_eq!(block, 3, "the next unowned block, not the previous list's");
+    }
+
+    #[test]
+    fn two_recordings_never_share_a_slot_inside_one_traversal() {
+        // Two title lists recorded at the same time (two `State`s) take
+        // blocks of their own: no slot one list's compute writes is one the
+        // other resets, so a replay's arguments can never be cleared by the
+        // other list inside a traversal. Only the pool's traversal reuses a
+        // block, and its taker resets the whole block before its compute.
+        let blocks = EpochBlocks::default();
+        let (mut a, mut b) = (None, None);
+        let mut a_slots = std::collections::HashSet::new();
+        let mut b_slots = std::collections::HashSet::new();
+        for _ in 0..SLOTS / 2 - SHARE_BLOCK_SLOTS {
+            let (sa, _, _, ta) = blocks.slot(&mut a);
+            assert!(!ta, "the run stays inside one traversal");
+            assert!(!a_slots.contains(&sa), "one list took slot {sa} twice");
+            assert!(!b_slots.contains(&sa), "two lists share slot {sa}");
+            a_slots.insert(sa);
+            let (sb, _, _, tb) = blocks.slot(&mut b);
+            assert!(!tb, "the run stays inside one traversal");
+            assert!(!b_slots.contains(&sb), "one list took slot {sb} twice");
+            assert!(!a_slots.contains(&sb), "two lists share slot {sb}");
+            b_slots.insert(sb);
+        }
+        assert_eq!(blocks.epoch(), 0);
+    }
+
+    #[test]
+    fn share_path_peek_ignores_the_per_list_slot_so_a_memo_probe_sees_no_false_wrap() {
+        // The memo probe uses this: under the share gate only vertex/index
+        // recycling invalidates a cached slice. The per-list slot cursor's
+        // exhaustion is a wrap there, not here.
+        let budget = MeshEmulBudget::from_mb(LOW_VRAM_RING_MB);
+        let mut cursor = RingCursor::default();
+        for _ in 0..SLOTS {
+            let _ = cursor.alloc_direct(budget, 0, 0, 0, 0, 1, 1, 1, 4, None);
+        }
+        assert!(cursor.peek_direct(budget, 1, 1, 1, 4, false).2, "the per-list path wraps");
+        assert!(
+            !cursor.peek_direct(budget, 1, 1, 1, 4, true).2,
+            "the share path must not wrap on the per-list slot cursor"
+        );
     }
 
     #[test]

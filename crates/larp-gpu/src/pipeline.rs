@@ -699,6 +699,13 @@ pub(crate) fn host_counts() -> [u64; 4] {
     [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
 }
 
+/// For the hitch line (`LARP_HITCH_MS`): pipelines made on a title thread
+/// that waited for them, and host pipelines made at all, since the start.
+pub(crate) fn hitch_counters() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (make::MADE_HERE.load(Relaxed), blobs::MADE.load(Relaxed))
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(feature = "diagnostics")]

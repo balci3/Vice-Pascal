@@ -496,6 +496,11 @@ pub(crate) struct State {
     mesh_memo: std::collections::HashMap<(u64, u64), MeshEmulMemo>,
     /// Per-list bump allocator cursor inside [`crate::mesh_emul::MeshEmulRing`].
     mesh_cursor: crate::mesh_emul::RingCursor,
+    /// The shared epoch's block this recording owns
+    /// (`LARP_MESH_EMU_EPOCH_SHARE`): the block whose targeted reset it
+    /// records, and how many of its slots it has taken. `None` for a list that
+    /// has not drawn yet (its first draw takes a block and records the reset).
+    mesh_share: Option<crate::mesh_emul::ShareBlock>,
     /// True once `MeshEmulRing::record_epoch_reset` has initialized the ring on the current host list.
     mesh_epoch_ready: bool,
     /// True after `flush_mesh_batch` transitions the ring to graphics read states,
@@ -2407,6 +2412,7 @@ impl State {
             mesh_batch,
             mesh_memo,
             mesh_cursor,
+            mesh_share,
             mesh_epoch_ready,
             mesh_ring_needs_uav_barrier,
             fixed_valid,
@@ -2476,6 +2482,7 @@ impl State {
         mesh_batch.clear();
         mesh_memo.clear();
         *mesh_cursor = crate::mesh_emul::RingCursor::default();
+        *mesh_share = None;
         *mesh_epoch_ready = false;
         *mesh_ring_needs_uav_barrier = false;
         *fixed_valid = 0;
@@ -2954,6 +2961,11 @@ impl State {
         }
         self.mesh_batch.clear();
         self.mesh_cursor = crate::mesh_emul::RingCursor::default();
+        // A new host list is a new recording: its first draw takes a fresh
+        // shared block (and records that block's reset) rather than joining
+        // the previous host list's block, whose arguments its own draws
+        // cannot prove are still zero.
+        self.mesh_share = None;
         self.mesh_epoch_ready = false;
         self.mesh_ring_needs_uav_barrier = false;
         self.set_again(list);
@@ -5219,6 +5231,78 @@ impl State {
         out
     }
 
+    /// Prepares the ring for `slice` on `list`: the args/counters epoch reset
+    /// and the transitions the compute's writes need.
+    ///
+    /// Off `LARP_MESH_EMU_EPOCH_SHARE` this is the per-list path byte for byte
+    /// (`record_epoch_reset` at the first draw and at a wrap). On, the reset is
+    /// the slice's shared block alone
+    /// ([`crate::mesh_emul::MeshEmulRing::record_block_reset`], 4 KiB + 1 KiB
+    /// targeted at the block), recorded inside this list before its own
+    /// compute: every slot a draw writes is zeroed by that draw's own list, so
+    /// no order of submissions can let another list's compute accumulate on
+    /// it. A vertex/index wrap and a block-pool traversal flush the deferred
+    /// batch first, so nothing a replay reads is written between its compute
+    /// and its place in the list.
+    fn prepare_mesh_epoch(
+        &mut self,
+        list: &HostList,
+        ring: &crate::mesh_emul::MeshEmulRing,
+        slice: &crate::mesh_emul::MeshSlice,
+    ) {
+        if !crate::mesh_emul::epoch_share_enabled() {
+            if !self.mesh_epoch_ready || slice.wrapped {
+                self.flush_mesh_batch(list);
+                ring.record_epoch_reset(list);
+                // The slices called back are the memo's: nothing cached in
+                // this epoch outlives it (the flush above clears an empty
+                // batch's memo not at all).
+                self.mesh_memo.clear();
+                self.mesh_epoch_ready = true;
+                self.mesh_ring_needs_uav_barrier = false;
+            } else if self.mesh_ring_needs_uav_barrier {
+                ring.barrier_batch_resume(list);
+                self.mesh_ring_needs_uav_barrier = false;
+            }
+            return;
+        }
+        // A vertex/index wrap recycles memory the deferred batch still reads, and
+        // a pool traversal can hand back a block this very list still has a
+        // replay in: both flush the batch before anything is written.
+        if slice.wrapped || slice.epoch_wrapped {
+            self.flush_mesh_batch(list);
+        }
+        let read_state = !self.mesh_epoch_ready
+            || slice.wrapped
+            || self.mesh_ring_needs_uav_barrier;
+        if slice.fresh_block {
+            // The block's slots may be ones an earlier recording wrote (the
+            // pool traversed) or ones this list never used. Its reset is the
+            // only writer, recorded inside this list ahead of this list's
+            // compute, so no submission order can clear a replay's arguments.
+            ring.record_block_reset(list, slice.block, read_state || slice.epoch_wrapped);
+            if slice.epoch_wrapped {
+                // The pool started a traversal: a block a cached slice's slot
+                // lives in can be handed out again. The memo is batch-scoped
+                // (every flush clears it); this keeps the invariant
+                // unconditional.
+                self.mesh_memo.clear();
+            }
+        }
+        // The compute writes both partitions; the previous batch's replays
+        // left them as vertex/index reads. A fresh block's reset already
+        // ordered the arguments' write, so only the partitions move then.
+        if read_state {
+            if slice.fresh_block {
+                ring.barrier_share_head(list);
+            } else {
+                ring.barrier_batch_resume(list);
+            }
+            self.mesh_ring_needs_uav_barrier = false;
+        }
+        self.mesh_epoch_ready = true;
+    }
+
     /// Flushes all deferred emulated mesh graphics draws in exact submission order `0..N`
     /// behind a single `MeshEmulRing::barrier_batch_after`.
     pub(crate) fn flush_mesh_batch(&mut self, list: &HostList) {
@@ -5699,6 +5783,7 @@ impl State {
                 let slice = if emul.group_bytes != 0 {
                     ring.alloc_direct(
                         &mut self.mesh_cursor,
+                        &mut self.mesh_share,
                         x,
                         1,
                         if compact_plan.is_some() {
@@ -5711,6 +5796,7 @@ impl State {
                 } else {
                     ring.alloc_direct(
                         &mut self.mesh_cursor,
+                        &mut self.mesh_share,
                         x,
                         emul.max_vertices,
                         emul.max_primitives,
@@ -5724,19 +5810,7 @@ impl State {
                         .checked_mul(12)
                         .is_some_and(|need| need <= u64::from(slice.index_bytes))
                 });
-                if !self.mesh_epoch_ready || slice.wrapped {
-                    self.flush_mesh_batch(list);
-                    ring.record_epoch_reset(list);
-                    // The slices called back are the memo's: nothing cached in
-                    // this epoch outlives it (the flush above clears an empty
-                    // batch's memo not at all).
-                    self.mesh_memo.clear();
-                    self.mesh_epoch_ready = true;
-                    self.mesh_ring_needs_uav_barrier = false;
-                } else if self.mesh_ring_needs_uav_barrier {
-                    ring.barrier_batch_resume(list);
-                    self.mesh_ring_needs_uav_barrier = false;
-                }
+                self.prepare_mesh_epoch(list, ring, &slice);
 
                 self.mesh_compute_uses_graphics_roots = true;
                 self.mesh_emul_bind = Some(MeshEmulBind {
@@ -5841,6 +5915,7 @@ impl State {
                 let slice = if emul.group_bytes != 0 {
                     ring.alloc_direct(
                         &mut self.mesh_cursor,
+                        &mut self.mesh_share,
                         groups,
                         1,
                         if compact_plan.is_some() {
@@ -5853,6 +5928,7 @@ impl State {
                 } else {
                     ring.alloc_direct(
                         &mut self.mesh_cursor,
+                        &mut self.mesh_share,
                         groups,
                         emul.max_vertices,
                         emul.max_primitives,
@@ -5864,19 +5940,7 @@ impl State {
                         .checked_mul(12)
                         .is_some_and(|need| need <= u64::from(slice.index_bytes))
                 });
-                if !self.mesh_epoch_ready || slice.wrapped {
-                    self.flush_mesh_batch(list);
-                    ring.record_epoch_reset(list);
-                    // The slices called back are the memo's: nothing cached in
-                    // this epoch outlives it (the flush above clears an empty
-                    // batch's memo not at all).
-                    self.mesh_memo.clear();
-                    self.mesh_epoch_ready = true;
-                    self.mesh_ring_needs_uav_barrier = false;
-                } else if self.mesh_ring_needs_uav_barrier {
-                    ring.barrier_batch_resume(list);
-                    self.mesh_ring_needs_uav_barrier = false;
-                }
+                self.prepare_mesh_epoch(list, ring, &slice);
 
                 self.mesh_compute_uses_graphics_roots = true;
                 self.mesh_emul_bind = Some(MeshEmulBind {

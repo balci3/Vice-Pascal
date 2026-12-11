@@ -12860,6 +12860,106 @@ impl Plots {
     }
 }
 
+/// How many counters a hitch line reads ([`hitch_read`]).
+const HITCH_COUNTERS: usize = 8;
+
+/// What `LARP_HITCH_MS` holds: the gap, in ms, at or above which a time
+/// between two presents is logged. Unset, empty, not a number and any
+/// value that is not above zero are off (0).
+fn hitch_limit_of(value: Option<&str>) -> f64 {
+    value
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| *v > 0.0)
+        .unwrap_or(0.0)
+}
+
+/// [`hitch_limit_of`] of the environment, read once.
+fn hitch_limit() -> f64 {
+    static LIMIT: OnceLock<f64> = OnceLock::new();
+    *LIMIT.get_or_init(|| hitch_limit_of(std::env::var("LARP_HITCH_MS").ok().as_deref()))
+}
+
+/// What a long time between two of the title's presents went to: ms
+/// preparing submissions, ms waiting for the card, ms comparing and copying
+/// back (those three since the last second's line, set to zero there),
+/// title memory copied (ms), then draws, submissions started, pipelines
+/// made on a title thread that waited, host pipelines made.
+///
+/// Nothing is read while `LARP_HITCH_MS` is off, so the layer is inert
+/// then (no counter touched, no line written).
+fn hitch_read() -> [u64; HITCH_COUNTERS] {
+    if hitch_limit() <= 0.0 {
+        return [0; HITCH_COUNTERS];
+    }
+    let (here, made) = crate::pipeline::hitch_counters();
+    [
+        SUBMISSION_US[0].load(Ordering::Relaxed),
+        SUBMISSION_US[1].load(Ordering::Relaxed),
+        COPY_BACK[0].load(Ordering::Relaxed),
+        PREPARING[0].load(Ordering::Relaxed),
+        crate::draw::drawn(),
+        STARTED.load(Ordering::Relaxed),
+        here,
+        made,
+    ]
+}
+
+/// `LARP_HITCH_MS` (default off): each time between two of the title's
+/// presents at or above this many ms is logged with where its time went;
+/// what is left over (`other`) is outside our submissions: the title's own
+/// threads, our locks, a title thread waiting for a pipeline being made,
+/// the present.
+fn hitch_line(last: &mut [u64; HITCH_COUNTERS], gap_ms: f64) {
+    let limit = hitch_limit();
+    if limit <= 0.0 {
+        return;
+    }
+    let now = hitch_read();
+    if gap_ms >= limit {
+        let d: [u64; HITCH_COUNTERS] = std::array::from_fn(|i| now[i].saturating_sub(last[i]));
+        let ms = |us: u64| us as f64 / 1e3;
+        let ours = ms(d[0]) + ms(d[1]) + ms(d[2]);
+        // Pipelines being made right now (a gauge, not a count of this gap):
+        // the title thread waiting for one is what `other` holds.
+        let being_made = crate::pipeline::host_counts()[2];
+        tracing::warn!(
+            "hitch: {gap_ms:.1} ms between presents: preparing {:.1} ms (title memory copies {:.1}), waiting for the card {:.1}, \
+             copying back {:.1}, other {:.1}; {} draws, {} submissions, {} pipelines made on a waiting title thread, \
+             {} made in all, {} being made now",
+            ms(d[0]),
+            ms(d[3]),
+            ms(d[1]),
+            ms(d[2]),
+            (gap_ms - ours).max(0.0),
+            d[4],
+            d[5],
+            d[6],
+            d[7],
+            being_made,
+        );
+    }
+    *last = now;
+}
+
+#[cfg(test)]
+mod hitch_tests {
+    use super::*;
+
+    #[test]
+    fn the_hitch_threshold_is_read_from_the_value() {
+        // Unset, empty, not a number, zero and negative are all off.
+        assert_eq!(hitch_limit_of(None), 0.0);
+        assert_eq!(hitch_limit_of(Some("")), 0.0);
+        assert_eq!(hitch_limit_of(Some("   ")), 0.0);
+        assert_eq!(hitch_limit_of(Some("abc")), 0.0);
+        assert_eq!(hitch_limit_of(Some("0")), 0.0);
+        assert_eq!(hitch_limit_of(Some("-5")), 0.0);
+        // A positive number is the threshold itself, trimmed.
+        assert_eq!(hitch_limit_of(Some("200")), 200.0);
+        assert_eq!(hitch_limit_of(Some(" 12.5 ")), 12.5);
+    }
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -12874,6 +12974,8 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    /// [`hitch_read`]'s counters at the present before (`LARP_HITCH_MS`).
+    hitch: [u64; HITCH_COUNTERS],
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -12891,6 +12993,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            hitch: hitch_read(),
             caption: None,
             plots: Plots::new(),
         }
@@ -12934,6 +13037,7 @@ impl Meter {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            hitch_line(&mut self.hitch, (now - before).as_secs_f64() * 1e3);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -12970,6 +13074,8 @@ impl Meter {
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
+        // Those counters start again from zero: so do the hitch line's marks of them.
+        self.hitch[..4].fill(0);
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
