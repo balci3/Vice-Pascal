@@ -1171,6 +1171,37 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   same beat vs `series-s-isolateB`, plus fps. GTX_EDITION.md documents it
   (E63 contract: only what local oracles can vouch for; this is a single
   knob, tuned after the owner compares).
+- **E65 — the 3.5 s mono-frame stall is fixed behind
+  `LARP_PIPELINE_RETRY_WAIT_MS` (default OFF = legacy); C4 traced to
+  VRAM-pressure auto texture-drop at 1080p (2026-12-11 ~17:50 TR).**
+  deepseek-v4.1-flash found it; owner verified by reading
+  `pipeline/make.rs:344-483` + `play.log:201/244-245`. Mechanism: a
+  non-lasting graphics pipeline that missed the 8 ms budget is waited for
+  IN FULL at its next ask (`dropped_once` → `waits_for_all` → `wait_for`),
+  and `wait_for` compiles it ON THE TITLE THREAD when no worker took it; one
+  driver compile is ≤2.1 s ⇒ a single first-seen variant (not in the
+  precompile list, `created_without_blob=0` proves the list was complete)
+  held one frame for 3533 ms while the same window's median was 16.6 ms
+  (`0.0 ms on the GPU` ⇒ CPU-side wait, not fence/GPU). Fix: gate
+  `LARP_PIPELINE_RETRY_WAIT_MS` caps that later wait PER FRAME (shared
+  `RETRY_SPENT`, not per-pipeline, so a thick frame waits ≤cap in total) and
+  drops the draw, leaving the compile to the workers; `lasting` (compute +
+  bake) keeps the unbounded wait; unset/0 ⇒ byte-identical legacy. Build
+  `58DA2FC3` as `larp-perf.exe` (NOT in bin); cargo test larp-shader 16/16 +
+  larp-gpu 61/61; protected exes untouched; git status showed only
+  make.rs. Other findings (no code): GPU-bound outdoors CONFIRMED (p95−median
+  ≈6 %, CPU prep 3-5 ms) so CPU↔GPU sync is NOT the bottleneck; the
+  `retire` queue accumulation 73→2371 objects (host.rs:1094-1205) is the
+  second VRAM suspect (not fixed, needs A/B); C4 flat textures at 1080p =
+  cardmem auto `ask_texture_drop`=1 under VRAM pressure (`streamed textures
+  1 levels below the title's choice`), free at 720p; C1/C5 = shadow acne +
+  `directional_shadow_quality=low` (layer has skip knobs only, no bias);
+  C2 = the no-rt GI clean-miss ambient 0.35f vs the intended 0.175f
+  (WAR-ROOM :1472, gate-less shader constant ⇒ not touched); C3 =
+  reflection/screen-probe stub miss falling to the title's 1.0 specular.
+  Test: add `set LARP_PIPELINE_RETRY_WAIT_MS=32` to the pascal launcher;
+  expect longest/99th to fall from ~3500/2930 ms to ≤~300 ms with a couple of
+  pop-in draws at world entry, median unchanged.
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed

@@ -349,10 +349,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             wait_budgeted(p, frame, budget);
             if p.made.get().is_none() {
                 // This pipeline has now lost a draw to the budget once;
-                // the next ask waits in full (below), so an unknown
-                // one-time draw can only be lost once, never forever.
+                // the next ask waits in full (below; capped by
+                // `LARP_PIPELINE_RETRY_WAIT_MS` when that is set, and left
+                // to the workers then), so an unknown one-time draw can
+                // only be lost once, never forever.
                 p.dropped_once.store(true, Ordering::Relaxed);
             }
+        } else if let Some(cap) = pipeline_retry_cap().filter(|_| !p.lasting()) {
+            wait_retry(p, frame, cap);
         } else if waits_for_all() {
             wait_for(p, frame);
         } else {
@@ -368,9 +372,121 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// The per-frame wait budget while `LARP_PIPELINE_WAIT_MS` is unset: 8 ms
 /// of worker-only wait ([`wait_budgeted`]) for the non-lasting graphics
 /// pipelines. A pipeline the budget dropped is waited for in full at its
-/// next ask (`dropped_once`, fix #335), so a draw is lost to it at most
-/// once per pipeline, never forever.
+/// next ask (`dropped_once`, fix #335) — by `wait_for` unless
+/// `LARP_PIPELINE_RETRY_WAIT_MS` caps that wait ([`wait_retry`]) — so a draw
+/// is lost to it at most once per pipeline, never forever.
 const DEFAULT_PIPELINE_WAIT: Duration = Duration::from_millis(8);
+
+/// The longest a later ask waits for a non-lasting graphics pipeline when
+/// `LARP_PIPELINE_RETRY_WAIT_MS` is set — one cap for all of a frame's later
+/// asks together ([`wait_retry`]); `0`/unset keeps the legacy unbounded
+/// [`wait_for`], behavior unchanged.
+///
+/// A pipeline that missed the 8 ms budget was waited for in full at its
+/// next ask, and [`wait_for`] makes it on the waiting title thread if no
+/// worker has taken it: one driver compile of the title's graphics programs
+/// is 0.45 s in 90 % of the cases and 2.1 s at most, so a single first-seen
+/// program held the frame for that long (E65's run: one 3533 ms frame with
+/// `2 being made`, all other frames of the window at a 16.6 ms median). With
+/// a cap the pipeline is left to the workers — already at the front of the
+/// queue, [`start`] having asked for it at the top of [`ready`] — and the
+/// draw or dispatch is dropped for the frames it is still being made,
+/// exactly as the first ask's budget already drops it once. Compute
+/// pipelines and the bake draws ([`Pending::lasting`]) keep the unbounded
+/// wait: their work is read by later passes and frames, and dropping it
+/// stays wrong for minutes (the note on [`waits_for_all`]).
+fn pipeline_retry_cap() -> Option<Duration> {
+    static CAP: OnceLock<Option<Duration>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let raw = std::env::var("LARP_PIPELINE_RETRY_WAIT_MS").ok();
+        let asked = parse_wait_ms(raw.as_deref());
+        if asked.is_none() && let Some(set) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            tracing::warn!(
+                value = %set,
+                "pipelines: LARP_PIPELINE_RETRY_WAIT_MS is not a number of ms; the unbounded wait stays"
+            );
+        }
+        let cap = retry_cap_for(asked);
+        if let Some(cap) = cap {
+            tracing::info!(
+                retry_wait_ms = cap.as_millis() as u64,
+                "pipelines: a later ask for a non-lasting graphics pipeline waits for the workers within \
+                 LARP_PIPELINE_RETRY_WAIT_MS and drops its draw rather than compiling on the title's thread"
+            );
+        }
+        cap
+    })
+}
+
+/// What `LARP_PIPELINE_RETRY_WAIT_MS` holds, as the cap: `0` and unset are
+/// `None` (the legacy unbounded [`wait_for`]); any other count is itself.
+fn retry_cap_for(asked: Option<u64>) -> Option<Duration> {
+    match asked {
+        Some(0) | None => None,
+        Some(ms) => Some(Duration::from_millis(ms)),
+    }
+}
+
+/// The frame `RETRY_SPENT` belongs to and what later asks took of it: one
+/// budget for all threads and all pipelines of a frame ([`wait_retry`]), so a
+/// frame thick with first-seen pipelines waits at most `cap` ms in all of
+/// them together and drops the rest, as [`wait`] does with [`WAIT_BUDGET`].
+/// A per-pipeline cap would stack (a frame of 100 dropped draws at 150 ms
+/// each is worse than the stall it meant to remove).
+static RETRY_SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+
+/// Waits up to what is left of the frame's cap for `p` (queued at the front
+/// by the caller's [`start`]) and leaves the compile to the workers: the
+/// title's thread is never the one making it here, so a slow driver compile
+/// costs a dropped draw and not a held frame. The watchdog is fed meanwhile
+/// ([`feeder`]) as [`wait_for`] does; what a made pipeline did not use goes
+/// back to the frame ([`wait_lasting`] banks its waits the same way).
+fn wait_retry(p: &Arc<Pending>, frame: u64, cap: Duration) {
+    let left = {
+        let mut spent = RETRY_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        if spent.0 != frame {
+            *spent = (frame, Duration::ZERO);
+        }
+        let left = cap.saturating_sub(spent.1);
+        spent.1 += left;
+        left
+    };
+    if left.is_zero() {
+        RETRIED[0].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let _zone = larp_tracy::zone!("pipeline: capped retry wait");
+    feeder();
+    let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+    let started = Instant::now();
+    until_made(p, left);
+    let waited = started.elapsed().min(left);
+    if p.made.get().is_none() {
+        RETRIED[0].fetch_add(1, Ordering::Relaxed);
+        RETRIED[2].fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
+        if RETRIED[0].load(Ordering::Relaxed) == 1 {
+            tracing::info!(
+                frame,
+                waited_ms = waited.as_millis() as u64,
+                cap_ms = cap.as_millis() as u64,
+                shaders = ?p.shaders,
+                "pipelines: a later ask left a pipeline to the workers and dropped its draw \
+                 (LARP_PIPELINE_RETRY_WAIT_MS)"
+            );
+        }
+    } else {
+        RETRIED[1].fetch_add(1, Ordering::Relaxed);
+        let mut spent = RETRY_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        if spent.0 == frame {
+            spent.1 = spent.1.saturating_sub(left - waited);
+        }
+    }
+}
+
+/// Later asks the cap dropped, later asks it ended with the pipeline made,
+/// and the milliseconds the drops waited (each a lower bound of the frame
+/// time it saved).
+static RETRIED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// What `LARP_PIPELINE_WAIT_MS` holds, in ms: `None` when the env is
 /// unset, empty or not a number ([`pipeline_wait_budget`] then keeps the
@@ -1543,6 +1659,9 @@ fn say_drained() {
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
             lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
             lasting_wait_ms = KEPT_MS.load(Ordering::Relaxed),
+            retry_dropped = RETRIED[0].load(Ordering::Relaxed),
+            retry_kept = RETRIED[1].load(Ordering::Relaxed),
+            retry_wait_ms = RETRIED[2].load(Ordering::Relaxed),
             created_graphics = CREATED[0].load(Ordering::Relaxed),
             created_compute = CREATED[1].load(Ordering::Relaxed),
             short_wait_episodes = SHORT[0].load(Ordering::Relaxed),
@@ -1644,6 +1763,10 @@ mod tests {
         assert_eq!(wait_budget_for(Some(0)), None);
         assert_eq!(wait_budget_for(Some(8)), Some(Duration::from_millis(8)));
         assert_eq!(wait_budget_for(Some(500)), Some(Duration::from_millis(500)));
+        // The later ask's cap is off unless asked for: nothing changes by default.
+        assert_eq!(retry_cap_for(None), None);
+        assert_eq!(retry_cap_for(Some(0)), None);
+        assert_eq!(retry_cap_for(Some(150)), Some(Duration::from_millis(150)));
     }
 
     #[test]
