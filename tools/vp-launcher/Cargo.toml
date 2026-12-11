@@ -1,0 +1,38 @@
+# Vice Pascal launcher/updater — intentionally a STANDALONE cargo project.
+# The empty [workspace] table below detaches this crate from the parent `larp`
+# workspace (which globs crates/* and apps/*), so the heavy GUI dependency
+# tree (eframe/egui, rfd, zip, ureq) never leaks into the main build graph.
+[workspace]
+
+[package]
+name = "vp-launcher"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Windows updater + launcher MVP for the Vice Pascal (Larp) compatibility-layer package"
+
+[[bin]]
+name = "vp-launcher"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+eframe = "0.33"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = { version = "2.10", features = ["json"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemInformation",
+] }
+
+[profile.release]
+lto = "thin"
