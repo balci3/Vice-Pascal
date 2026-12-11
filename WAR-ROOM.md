@@ -1587,6 +1587,25 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   with a warning comment; S36's recipe corrected accordingly (one spatial
   upscaler rule stands: internal FSR native OR LS FSR, never off+LS).
   Re-run order: hitch röntgen first (spike family), then epoch A/B.
+- **E81 — CORRECTION: epoch-share is NOT exonerated, it is the CRASH
+  CULPRIT; S37 QUARANTINED (2026-12-12 ~01:15 TR).** Both crashes (the
+  22:02 larp-epoch run and the 22:05 larp-next hitch run) share ONE
+  variable: `LARP_MESH_EMU_EPOCH_SHARE=1`. The 22:05 log order is
+  decisive: ring allocated → `mesh-emul epoch: shared` INFO → first
+  emulated-mesh use → `first-chance exception 0xc0000005 at
+  nvwgf2umx.dll+0x6c0aea (read 0x18: nothing mapped)` → unhandled → title
+  Breakpad. The earlier `FSR_API_DEBUG_ERROR … maxUpscaleSize` line was a
+  NON-FATAL title WARN from the upscaler=off recipe (E80 fix stands on its
+  own merit) — a red herring for the crash; my E80 "exoneration" of the
+  epoch path was wrong and is hereby retracted. Suspect for the fix lane:
+  the share path's first block reset (record_block_reset mesh_emul.rs:1243
+  — reset-src resources / narrow barrier ranges at first use; fields exist
+  at :1062-1063, creation/ordering in the shared path to audit). Action:
+  env pulled from series-s-hitch.cmd and series-s-epoch.cmd with
+  QUARANTINE comments; gate default stays OFF so every shipped preset and
+  the release are untouched; S37 stays out of v2.13 until a fix agent
+  proves the first-reset path on real hardware. Hitch röntgen (E79) is
+  unaffected and re-runs clean without the share flag.
 - **E76 — S35 landed: tight ring reservation `C8CEE5AC` as `larp-tight.exe`;
   police-scene discrimination protocol armed (2026-12-12 ~01:20 TR).**
   deepseek corrected the finding while fixing it: 256 = D3D12 spec
