@@ -1572,6 +1572,21 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   Vehicles: series-s-hitch.cmd (röntgen + the Agility A/B switch),
   whitelist + LARP_HITCH_MS/LARP_AGILITY. First commit missed the two
   apps/ files (add path slip); second commit carries them + this entry.
+- **E80 — CRASH ATTRIBUTED: `LARP_UPSCALER=off` is POISON on this title
+  build (FSR4 shipping-config assert); epoch-share exonerated pending
+  clean re-run (2026-12-12 ~01:10 TR).** Both series-s-hitch and
+  series-s-epoch crashed with the title's own Breakpad handler; the line
+  before: `title said: FSR_API_DEBUG_ERROR: Shipping FSR4 configuration
+  mismatch: maxUpscaleSize must be 1920x1080; received 1280x720` — with
+  the upscaler fully off the title falls into its fixed-1080p FSR4
+  shipping path and asserts on our 720p output; stack = driver + title
+  image dll, NOT the layer's epoch share (which was the shared variable
+  of the two cmds and is now cleared of suspicion until a clean re-run).
+  Fix shipped to the three LSFG-chain cmds (lsfg/hitch/epoch):
+  `LARP_UPSCALER=fsr` + `LARP_UPSCALER_SCALE=1` (native) instead of off,
+  with a warning comment; S36's recipe corrected accordingly (one spatial
+  upscaler rule stands: internal FSR native OR LS FSR, never off+LS).
+  Re-run order: hitch röntgen first (spike family), then epoch A/B.
 - **E76 — S35 landed: tight ring reservation `C8CEE5AC` as `larp-tight.exe`;
   police-scene discrimination protocol armed (2026-12-12 ~01:20 TR).**
   deepseek corrected the finding while fixing it: 256 = D3D12 spec
