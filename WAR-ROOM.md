@@ -928,6 +928,54 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   remove an unknown-purpose guard; read the cache key before blaming cache;
   new root constant ⇒ collision scan; agent claims are not narrative until
   field-verified). Pointer only; the doc is the note.
+- **E56 — S21 audit (deepseek-v4.1-flash, owner-verified by reading): 6 of 7
+  hypotheses REFUTED with file:line + cache evidence; the surviving mechanism
+  = the semantic output plan's silent row-alias/Zero attribute misfeed,
+  consumed only under native-interp (2026-12-11 ~14:00 UTC).** REFUTED: H1
+  9-bit index overflow (the prologue refuses threads>128 / maxv>256 /
+  maxp>256, `lower.rs:6340`; 0 of the semantic cache blobs have maxv>256;
+  the CS never stores edge-flagged words, `lower.rs:14915-14935` ⇒ the CS
+  0x3FF vs VS 0x1FF mask asymmetry is real but inert); H2 stale index words
+  (the per-pass pre-cull guarded stores cover every written_prims slot,
+  `lower.rs:6466-6500`; per-draw counter slots `mesh_emul.rs:180-191`; the
+  epoch reset zeroes args+counters, `mesh_emul.rs:309-377`); H3 claim-order
+  permutation (slices are self-contained; args adds exactly 3*written_prims
+  per successful claim, `lower.rs:6419-6428` ⇒ the triangle union is
+  order-invariant; noted as a fragility invariant to test); H4 interp
+  mapping (the PS's interpolation comes from the PS's own PSV0, not the
+  unpack VS's; the mapping `mesh_vs.rs:611-619` is correct; the from_prim
+  branch is inert: prim_dwords=0 in all 2451 semantic MS cache records); H6
+  dword-offset asymmetry (the retain filters only s.inputs,
+  `lower.rs:2550-2552`; layout, metadata and the exports all walk the same
+  s.outputs enumeration); H7 multipass slot math (every semantic MS in the
+  cache: threads=maxv=maxp=128 ⇒ cnt*threads+flat==flat, fold≡materialize);
+  EK group_base plumbing (USER_GROUP_BASE is never injected into the mesh
+  CS; the slice base is the same slice.vertex_gpu for the CS UAV and the VS
+  SRV, `draw.rs:5273-5298`; units agree: claim dwords << 2). CONFIRMED as a
+  real code path (H5): find_mesh_output's kind-0 row fallback ignores the
+  semantic NAME and feeds any output sharing the row (`mesh_vs.rs:735-740`);
+  an unmatched input falls to OutputSource::Zero silently (`mesh_vs.rs:600`).
+  Cache forensics: PS inputs include NORMAL#0/1/2 and POSITION#0/1 names
+  that appear in NONE of the 2451 semantic mesh outputs ⇒ a real MS+PS
+  pairing that hits this feeds the PS another attribute (e.g. TEXCOORD) as
+  its normal ⇒ per-triangle shading mosaic + magenta families; visible only
+  under LARP_NOMESH_INTERP=1 (with interp=0 the reads fold to constants,
+  `lower.rs:12844-12893`), which is exactly why legacy is clean. Needle
+  triangles UNEXPLAINED by this (positions are numerically identical to
+  legacy) — classed as alpha-tested card artifacts or a separate strike;
+  UNCLEAR. NO FIX APPLIED (correct per the adopted rules): no proven
+  in-use misfed pairing yet; the candidate fixes (drop the row fallback /
+  prefer Zero) could break legitimate name-mismatched pairings; any
+  mesh_vs.rs edit rotates the translation key. NEXT ORACLE (no field run):
+  plan-feed census instrumentation at pipeline creation — the semantic-only
+  arm `pipeline/host.rs:1255-1269`, out-of-band stats, VS bytes must stay
+  identical — then a LOCAL precompile over all 83122 real pairings reads the
+  per-pipeline semantic/row-alias/zero counts from the log; compiled-0 on
+  both keys afterwards = the translation-neutrality certificate (the
+  texture-safety proof). Only after the census: a targeted fix, then AT
+  MOST ONE field run (series-s.cmd, officers beat). Owner verified the
+  agent's load-bearing claims by reading lower.rs:6340, host.rs:1251-1269,
+  lower.rs:12844-12893, mesh_vs.rs:711-741.
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
