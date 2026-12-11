@@ -1,5 +1,8 @@
 # larp (Community Enhanced Fork)
 
+> ## ▶ Play it — v2.12 binary zip, not the source zip
+> Download **`Vice-Pascal-2.12.zip`** from this repository's **Releases** page (asset under the v2.12 tag). Do **not** extract GitHub's auto-generated *Source code* zip as your install: it carries the `.larp-root` marker file and the layer refuses to keep caches inside a marked source tree (the error names it). Extract the binary zip **outside the game folder** (e.g. `C:\Vice-Pascal-2.12`), double-click **`PLAY.cmd`**, drag & drop `game_scarlett_master.exe` when asked — done. Full guide: **`INSTALL.md`** inside the zip. The shipped preset is the field-verified GTX 1080 Ti / Pascal one (cascade-selective shadow skip `far`, 32 ms pipeline-stall cap, 128 MiB upload arena): 22 fps / 45 ms outdoors, 16 fps at night. Building from source instead: keep the repo, your game and your caches in separate folders.
+
 A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
 compatibility layer that runs an Xbox Series title natively on Windows from
 files the user supplies.

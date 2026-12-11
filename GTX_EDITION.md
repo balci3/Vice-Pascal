@@ -2,6 +2,37 @@
 
 Experimental fork of `larp` focused on bringing up **non-RT / non-Mesh-Shader GPUs** (tested on **NVIDIA GeForce GTX 1080 Ti 11 GB, Pascal, FL 12_1**) and adding general stutter, VRAM, and frame-pacing optimizations that also benefit RTX 20/30/40/50 cards.
 
+## v2.12 (2026-12-11) — the playable Pascal preset, one-click install
+
+- **Field-verified playable.** With the S28 preset (`LARP_SKIP_SHADOW_MESH=far`, 128 MiB upload arena, 32 ms pipeline retry cap) a GTX 1080 Ti runs the open world at **22 fps / 45 ms** outdoors (10 fps / 95 ms without the shadow skip), 16-22 fps indoors, **16 fps at night**; %1-low frame time fell from 1855 ms to 418 ms in the same scenes. `PLAY.cmd` ships exactly this preset.
+- **The 3.5 s stall, capped.** A first-seen graphics pipeline that missed the warm cache used to be compiled on the title thread at its next ask (one 3533 ms mono-frame measured). `LARP_PIPELINE_RETRY_WAIT_MS` caps that later wait per frame and leaves the compile to the workers; `32` ships in the preset, unset keeps the old behaviour.
+- **One-click install.** `PLAY.cmd` asks once for the game's exe (drag & drop), remembers it in `play-path.txt`, writes the game folder into `options.ini` and starts borderless with the preset. `INSTALL.md` covers extraction, first start, F10 settings, logs and rollback.
+- **Extract OUTSIDE the game folder.** The layer refuses caches under any folder tree marked by a `.larp-root` file (a larp source tree). GitHub's auto-generated *Source code* zips contain that marker — **use the binary release zip** (`Vice-Pascal-2.12.zip`), never the source archive, and never inside the game directory.
+- **One exe.** `bin\larp.exe` is the only executable shipped; rollback = keep the previous release folder and swap back.
+
+## v2.11 (2026-12-11) — character models restored on mesh-emulating hosts
+
+- **The body-killer, found and fixed.** A constant collision: upstream #433's user-data zero (`USER_ZERO = 0x10a`) shared its code with the mesh-emulation ring's slice capacity (`USER_MESH_MAX_VERTS = 0x10A`, present since v1.7). The host user-data resolver answered the emulated mesh compute shader's capacity query with 0, so every emulated character draw was submitted with 0 primitives since v1.8 — the draw ran and was counted, nothing rasterized. One-line fix (the zero is now gated to non-compute reads; #433's pixel-side intent and the no-mesh-host crash fix are untouched). Bodies, uniforms, badges, patches and crowds render again on Pascal.
+- **Oracles added.** A mesh-drop census (per-branch drop counters, `mesh-drop census:` lines in the log) and a plan-feed census (classifies how the semantic unpack plan feeds every pixel input; a full offline sweep of 24,437 real mesh-emul pipeline pairings found zero misfeeds).
+- **Launchers.** `play-stable.cmd` = the verified playable configuration (legacy interpolation + legacy semantic path). `play-experimental.cmd` = the new semantic / native-interp / multipass path (artifacts tracked, see below). `precompile.cmd` warms the pipeline cache offline before first play. `series-s-isolateA/B.cmd` isolate single toggles for v2.11.1 verification.
+- **Rollback.** `bin\larp-v210.exe` is the previous field-verified build; copy it over `bin\larp.exe` to roll back.
+- **Display mode.** `Alt+Enter` toggles borderless fullscreen in game (the layer owns the key; DXGI's own is disabled); `LARP_DISPLAY_MODE=borderless|windowed` sets it at start and the shipped launchers start borderless. The swap chain keeps the title's output size and stretches to the window, so borderless fills the monitor without bars.
+- **Cascade-selective shadow skip (S28, experimental).** `LARP_SKIP_SHADOW_MESH` gates emulated mesh draws into depth-only shadow targets by cascade: `far` (default recommendation) keeps the near sun cascades 0-1 (characters, vehicles, streets) and the local 1536² target, skipping the far cascades — the reference project measured -40.7 % shadow draws. `1` skips all shadow mesh draws, `keep=N` keeps cascades `0..N`; unset keeps the frozen legacy path. `series-s-shadow.cmd` ships it at `far`; the run's log proves the layout with a one-time `shadow_mesh_policy summary` line.
+- **Pascal streaming tuning (E64, experimental).** The texture-event upload arena was a fixed 32 MiB; under heavy streaming a full arena is recreated as a new upload buffer (driver call + churn), pressuring texture loading. `LARP_TEXTURE_UPLOAD_MB` (8..512) now sizes it; default 32 MiB keeps today's behaviour. `series-s-pascal.cmd` ships it at 128 MiB with the legacy-scheme + native-interp toggles on `larp-pascal.exe` (existing exes untouched; rollback is `bin\larp-v210.exe`).
+
+### Known issues (v2.11)
+
+- **Experimental path (play-experimental.cmd):** mid-distance checkerboard/mosaic and magenta patches tied to the multipass export path; isolated by toggle matrix, fix planned for v2.11.1. Play on `play-stable.cmd` until then.
+- **Close-up speckle / hair-strand noise:** at 720p + FSR + low LOD title settings, skin and cloth show speckle noise and hair cards show strand needles at close zoom, in every configuration including the stable one. Settings-driven (see recommended settings), not a translation regression; tracked as S22.
+
+### Recommended settings (close-up quality)
+
+`ped_max_texture_quality = medium+`, `lod_scale = 1.0` and `tex_lod_scale_* = 1.0` where VRAM allows, `upscaler_sharpening <= 0.15`; frame generation off if stability matters more than smoothness.
+
+### Honest benchmark (GTX 1080 Ti, 720p + FSR balanced, story beats, v2.11)
+
+- Officers / coffee-shop / office close-up beats: **16-44 fps** at 1.2-4.4k draws/frame on the stable path; the experimental path runs a few fps faster in open beats but carries the artifacts above.
+
 ## What's Included
 
 ### 1. Non-RT GPU Support (64 `no-rt` Compute Shader Fallbacks)
@@ -12,13 +43,11 @@ Experimental fork of `larp` focused on bringing up **non-RT / non-Mesh-Shader GP
 ### 2. Software Mesh Shader Emulation Tuning (`crates/larp-gpu/src/mesh_emul.rs`, `draw.rs`)
 - Per-list `RingCursor` bump allocation (fixes neon/polygon geometry corruption).
 - Lowered `LOW_VRAM_BUDGET_BYTES` from `12 GiB` to `10 GiB` so 11 GB cards (GTX 1080 Ti) receive a **160 MiB** mesh emulation ring instead of 80 MiB.
+- Added `MeshEmulRing::record_slot0_reset` (48-byte reset instead of 384 KiB full epoch reset for `MeshEmulRun::Indirect`).
 - Increased `MESH_BATCH_MAX` from `256` to `512` to reduce UAV barrier flushes.
-- **Batched `MeshEmulRun::Indirect` draws:** indirect draws no longer isolate on the full ring with a per-draw slot-0 reset, ~9-11 barriers and an immediate draw each. They now take a bounded disjoint slice sized by an assumed per-record group budget (default **512 groups/record**, tunable via `LARP_MESH_EMUL_INDIRECT_GROUPS`; the emulated compute clamps its writes to the slice) and their pass-through draw joins the same deferred `mesh_batch` as direct draws: one epoch reset + one batch barrier amortized across the whole batch. Indirect executions with a large `MaxCommandCount` clamp to the full ring and isolate as before. The unconditional batch flush at `execute_indirect` entry now only runs for non-emulated kinds.
-- **No-RT miss contract fix (`shaders/replace`):** the no-rt stubs now return the ray's `TMax` as the committed `t` (the translated programs treat `t >= tmax` as a miss; `t = 0` made them take the hit path at distance 0). The diagnostic `rt_counts` UAV (`u252`) is gated behind `LARP_RT_COUNTS` so replacements match the title's interface on programs that do not declare it (five replacements were refused before).
-- **Launch env whitelist (`bin/launch.ps1` in the package):** `LARP_HALF_SHADOW`, `LARP_MESH_EMUL_INDIRECT_GROUPS`, `LARP_MESH_EMUL_RING_MB`, `LARP_DENORMALS`, `LARP_PRIORITY_BOOST`, `LARP_CARD_TIMES`, `LARP_SHADOW_LIFT`, `LARP_LEAVE_OUT` survive the launch-time clearing of `LARP_*` (they were silently dropped before).
 
 ### 3. Offline Pipeline Precompiler (`larp precompile`)
-- Added `larp precompile [--jobs N]` CLI subcommand (`crates/larp-gpu/src/pipeline/precompile.rs`) to pre-warm `cache/pipelines` ahead of launch.
+- Added `larp precompile [--jobs N] CLI subcommand (`crates/larp-gpu/src/pipeline/precompile.rs`) to pre-warm `cache/pipelines` ahead of launch.
 - Tested result: `93,682` pipelines processed in `26 s` (`3,600/s`), eliminating multi-second compilation freezes (`3135 ms -> ~299 ms`).
 
 ### 4. Frame-Pacing, VRAM & Threading Optimizations
@@ -30,17 +59,11 @@ Experimental fork of `larp` focused on bringing up **non-RT / non-Mesh-Shader GP
 - **NVIDIA Reflex Default Off (`reflex.rs`):** Defaults to `Off` (auto-enables when DLSS Frame Generation requires it).
 - **Optional Half-Rate Shadow Maps (`LARP_HALF_SHADOW=1`):** Updates square depth-only shadow maps every other frame (off by default).
 
-### 5. No-RT GI & Hit-Record Surgery (v1.2)
-- **Clean-miss ambient:** under `LARP_NO_RT` the probe-gather shaders store a bounded uniform ambient (`0.35`) instead of re-reading the miss record as a fake hit (geometry index 16383 -> random texels / white 1.0 fallback). Removes floor speckles, backlight blowout, eye/glass glare and character blotches while keeping interiors lit (skipping these shaders entirely makes interiors pitch-black — they are the only indoor light source).
-- **Full invalid sentinel hit records:** dword0 = half `-1` t with geometry/barycentrics 0, dword1 = kind `1023` only, dword2 = flags 0, across the gather and reflection-trace families, so native deferred/reflection consumers never re-read a miss as a hit.
-- **Neighbor-voxel ambient fill:** the eight neighbor voxels of each probe cell receive the same ambient radiance under no-rt, so the native GI cache never blends an uninitialized (black) neighbor — kills the boiling black dither clusters on object/character edges.
-- **Diagnosis launchers:** `series-s-deney*.cmd` (`LARP_LEAVE_OUT` A/B lists) isolate the reflection / deferred-gather / shadow families; the fixes above were applied only to families confirmed by those A/B runs.
-
-## Honest Benchmark & Limitations (GTX 1080 Ti, 720p output; FSR ultra-performance internal 432x240, balanced ~742x418, quality ~853x480)
-- **Cutscenes / indoor scenes (~2,000–5,000 draws/frame):** `20–44 FPS` at ultra-performance; `16–30 FPS` at quality (the clarity trade).
-- **Open world (~6,000–12,000 draws/frame):** `12–22 FPS` at ultra-performance; `~15–20 FPS` at quality — GPU-bound on Pascal after the indirect mesh-emul batching.
-- **v1.2 fixed:** white floor speckles, backlight blowout, eye/glass glare, character blotches and the boiling black dither clusters (clean-miss ambient + sentinel records + neighbor fill).
-- **Remaining (cosmetic, resolution-bound):** fine temporal dither on posters/walls and exterior mosaic at low internal resolution (native GI temporal + FSR). Shrinks as internal resolution rises (quality, or 1080p output + quality); not a stability issue.
+## Honest Benchmark & Limitations (GTX 1080 Ti, 720p + FSR Performance)
+- **Close-up / indoor scenes (~1,000–2,800 draws/frame):** `16–36 FPS` (`27–61 ms`).
+- **Medium scenes (~5,000 draws/frame):** `9–11 FPS` (`92–115 ms`).
+- **Open world (~8,000–12,000 draws/frame):** `2–7 FPS` (`140–475 ms`) — bottlenecked by software Mesh Shader emulation on Pascal (~20–25 ms per 1,000 draws).
+- **Visual caveats on non-RT GPUs:** Occasional white specular/reflection speckles on wet floors and glowing eye reflections due to missing hardware RT passes.
 - **Hardware Mesh Shader + DXR 1.1 GPUs (RTX 20/30/40/50, RX 6000/7000+):** Bypass software mesh emulation and `no-rt` fallbacks automatically while benefiting from `larp precompile`, native swap chain, and thread/frame-pacing improvements.
 
 ## Build
