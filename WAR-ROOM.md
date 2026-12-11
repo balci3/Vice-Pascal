@@ -800,6 +800,60 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   counts, or a DRED frame capture) so the body-killer is found by numbers,
   not screenshots (the agent cannot view images; the water/sunset beat is
   an S18 washed beat and was a bad oracle all night).
+- **E50 — census FALSIFIES dispatch-drop; the killer is shader-side, not a
+  drop (2026-12-11 ~08:20 TR).** v2.8-census (commit `7f88954`, SHA
+  `843DEE18`) added always-on (release) counters for the three mesh-dispatch
+  drop classes + a 5 s `mesh-drop census: A= B= C= drawn= dropped_pipelines=`
+  line. Owner ran `series-s-v27legacy.cmd` at the officers beat. Readings:
+  **A=0→310→322 (world-entry spike then PLATEAU), B=0, C=0, drawn
+  18k→133k→457k (growing).** So mesh-emul dispatches RUN (run_mesh_emul
+  true, nothing refused) and the draw count climbs — yet no bodies on screen.
+  Class C is structurally impossible on an emulated-mesh host
+  (`host.rs:625-651`: every mesh pipeline on an `emulates_mesh` host goes
+  through `build_mesh_emul_pipeline`; `mesh=true, mesh_emul=None` is built
+  only on the native path). The only permanent drop class is A
+  (`make.rs:175-187` caches creation-`None` forever, no retry) — but A
+  plateaus, so even A is not it. VERDICT: draws submit but produce no
+  visible geometry ⇒ the body-killer lives in the SHADER EXPORT / signature,
+  not the dispatch path. Dispatch-drop (v2.1 S4) is exonerated as the body
+  cause (it stays for the world-door crash).
+- **E51 — fulllegacy (EVERY toggle off) still body-less ⇒ toggle-independent
+  killer confirmed (2026-12-11 ~09:00 TR).** `series-s-fulllegacy.cmd` =
+  v2.8-census + #433 off (code) + LARP_NOMESH_INTERP=0 (S1) +
+  LARP_MESH_SEMANTIC=0 (S2) + LARP_MESH_MULTIPASS=0 = v1.7's exact toggle
+  behaviour. Result at the officers beat: **still only hair + trees, no
+  bodies.** So the killer is in the ALWAYS-ON v1.7→HEAD code the toggles do
+  not gate. Combined with E50 (draws run, no geometry) this points at an
+  always-on shader-translation difference, not S1/S2/multipass/#433.
+- **E52 — v2.9: subagent byte-diff names the killer = MY OWN S19
+  retain-revert (2026-12-11 ~10:30 TR).** A qwen4-max#high subagent ran the
+  v1.7↔HEAD byte-diff of the mesh-emul data path (`draw.rs`, `mesh_emul.rs`,
+  `host.rs`, `lower.rs`) and proved the LEGACY path is byte-identical
+  (`mesh_emul.rs` unchanged; `draw.rs` legacy `alloc_direct`+indexed
+  ExecuteIndirect identical; CS legacy prologue/record-offset/cull identical;
+  `mesh_vs::build` pass-through VS identical; USER_ZERO gated; the new
+  `in_range` guard is visibility-neutral). The ONE always-on difference left:
+  **S19 (v2.6, `919d91e`) removed v1.7's `s.inputs.retain(|e| e.kind != 28)`
+  guard.** Mechanism: the body pixel shader carries **SV_Barycentrics
+  (kind 28)** in its signature; the pass-through VS (`mesh_vs.rs:58`) never
+  writes it and Pascal has no hardware path, so re-declaring kind-28 made
+  body-PS draws submit but produce no visible geometry → the floating-heads +
+  textured-world + no-bodies pattern, with EVERY toggle off (toggle-
+  independent, matching E51). Barycentrics-free programs (world, hair) don't
+  declare it and draw fine. S19's "misaligned attributes" theory was FALSE
+  (rows are explicit `e.row`; dropping kind-28 shifts no other register — and
+  v1.7 retained and was GOOD). FIX: restored the guard at
+  `lower.rs:2550-2552`. Semantic unpack-VS (`build_output_plan`) already
+  skips kind-28, so the S2 texture win is preserved. S4 crash-fix untouched.
+  Commit `8efd873`, SHA `9A589BA7` (EXE_MATCH), packaged to `bin\larp.exe`
+  (old census exe kept as `larp-v28census.exe`). Precompile: **compiled=3,
+  cached=83119, EXIT=0** (translator-source change rotated the content-
+  addressed hex layer ⇒ the 3 body programs re-translated; the
+  `compiled/cached` PSO-blob layer is orthogonal). PENDING final field
+  verification: owner runs `series-s.cmd` (DEFAULT toggles = S1+S2+multipass
+  ON, since the fix is toggle-independent) at the officers beat — expect
+  bodies + textures TOGETHER (the original goal). If bodies-only/missing,
+  next oracle = program-per-export counters or DRED.
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
