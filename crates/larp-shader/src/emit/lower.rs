@@ -2533,18 +2533,23 @@ impl<'a> Lower<'a> {
         }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
-        // S19 (E43): the ported patch's SV_Barycentrics retain is REVERTED.
-        // Dropping kind-28 elements shifts the POSITION of every later input
-        // in `s.inputs`, while the mesh-emul export plans keep the pre-retain
-        // order (legacy: row/col guessed from the console signature; semantic:
-        // ring slots written by the CS). Programs whose console signature
-        // carries barycentrics (character bodies: pull-model interpolation)
-        // then read misaligned attributes and vanish, while barycentric-free
-        // programs (world surfaces, hair cards) stay aligned — exactly the
-        // field pattern (floating heads over a textured world). v1.3/v2.1
-        // never retained and drew bodies; the fold path and the native-interp
-        // path never READ kind-28 elements, so declaring them unread is
-        // harmless on this host (v2.1 proved it).
+        // Keep SV_Barycentrics (kind 28) OUT of a pixel program's input
+        // signature on a host that avoids barycentrics: such a program never
+        // READS it (`barycentric()` folds the weights to a constant; the fold
+        // and native-interp attribute paths read the interpolated element, not
+        // the weights), and the mesh-emul pass-through VS does not — cannot —
+        // output it. Declaring a rasterizer system value the hardware has no
+        // path for, and the draw's VS never supplies, is what makes the NVIDIA
+        // driver yield no visible geometry for the emulated character-body draw
+        // (it is still submitted: the mesh-drop census counts it `drawn`).
+        // v1.7 (31671f0) dropped kind-28 here and drew bodies; the S19 revert
+        // re-declared it and the bodies vanished with EVERY toggle off. Rows are
+        // explicit (`e.row`), so dropping it shifts no other element's register;
+        // the S19 "misaligned attributes" theory was false (v1.7 retained and
+        // was GOOD). Restoring the v1.7 guard.
+        if s.pixel && avoids_barycentrics() {
+            s.inputs.retain(|e| e.kind != 28);
+        }
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
         if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
