@@ -976,6 +976,32 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   MOST ONE field run (series-s.cmd, officers beat). Owner verified the
   agent's load-bearing claims by reading lower.rs:6340, host.rs:1251-1269,
   lower.rs:12844-12893, mesh_vs.rs:711-741.
+- **E57 — plan-feed census run: H5 REFUTED by the log oracle; the
+  instrumentation proven translation-neutral (compiled 0 on both keys)
+  (2026-12-11 ~14:26 UTC).** The census build (SHA `8365B77E`; deployed as
+  `bin\larp-census.exe`, `bin\larp.exe` stays v2.10 `624FDCEC`) ran the
+  precompile twice locally. Default key: `plan-feed census: pipelines=24437
+  misfed=0 row_alias=0 zero=0` — across ALL 24437 real semantic mesh-emul
+  MS+PS pairings not one input is fed by a register alias or by Zero: the
+  silent fallback of `build_output_plan` never fires in this title (the
+  NORMAL/POSITION PS inputs of the cache forensics never pair with a
+  mesh-emul draw). H5 is DEAD as the artifact cause (the code path is real
+  but unused here). Both keys: `0 compiled, 83122 cached` ⇒ the
+  instrumentation changed no translation and no blob (the neutrality
+  certificate = the texture-safety proof); runs took 172-183 s. The first
+  attempt failed instantly (EXIT=1): the precompile needs `shader-replace\`
+  and the Agility DLLs BESIDE the exe — fixed by running the census exe from
+  `bin\`. Next, two tracks: (a) an S1 native-interp deep audit by the same
+  deepseek session (eval_channel/Eval classes, find_input renumbering after
+  the retain filter, Interp::Vertex modes in the unpack plan vs legacy
+  build, needle-triangle taxonomy, an A/B prediction table); (b) the field
+  isolation, scopes precompiled and launchers written:
+  `series-s-isolateA.cmd` (SEM=1, INTERP=0, MULT=0) and
+  `series-s-isolateB.cmd` (SEM=0, INTERP=1, MULT=0), both running
+  `larp-census.exe` (the scopes were precompiled under that build's key).
+  The C run (multipass isolation) is deliberately dropped: every one of the
+  2451 semantic MS cache records has threads=maxv=maxp=128 ⇒
+  fold≡materialize (H7 inert).
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
