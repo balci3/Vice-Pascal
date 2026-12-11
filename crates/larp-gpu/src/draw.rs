@@ -1926,6 +1926,58 @@ fn dropped(pipeline: usize) {
     }
 }
 
+/// Mesh dispatches dropped since the start, by branch of [`State::dispatch_mesh`]
+/// (counted in every build, release included: the field oracle for the character
+/// bodies that vanish on mesh-emulating hosts).
+/// A: no host pipeline (being made, or refused for good — `pipeline::make` keeps
+/// a refusal as the answer); B: `run_mesh_emul` returned false (direct or
+/// indirect); C: a real mesh dispatch refused on a host without mesh shaders.
+static MESH_DROP_A: AtomicU64 = AtomicU64::new(0);
+static MESH_DROP_B: AtomicU64 = AtomicU64::new(0);
+static MESH_DROP_C: AtomicU64 = AtomicU64::new(0);
+
+/// The title pipelines dropped by branch B or C, deduplicated and capped: the
+/// census line names them so a field run can point at the programs.
+static MESH_DROP_IDS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes a pipeline dropped by B or C (at most 64, each once).
+fn mesh_drop_id(pipeline: usize) {
+    let mut ids = MESH_DROP_IDS.lock().unwrap_or_else(|e| e.into_inner());
+    if ids.len() < 64 && !ids.contains(&pipeline) {
+        ids.push(pipeline);
+    }
+}
+
+/// Says the mesh-drop census every 5 seconds: one line with the cumulative
+/// counts and the dropped pipelines. Cheap on the hot path (one clock read and
+/// a relaxed load); the lock and the line come only when the gate opens.
+fn mesh_drop_census() {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let epoch = EPOCH.get_or_init(std::time::Instant::now);
+    let now_ms = epoch.elapsed().as_millis() as u64;
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) < 5_000 {
+        return;
+    }
+    // One thread says it; the others go on with their dispatch.
+    if LAST_MS
+        .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let ids = MESH_DROP_IDS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    tracing::info!(
+        "mesh-drop census: A={} B={} C={} drawn={} dropped_pipelines={:?}",
+        MESH_DROP_A.load(Ordering::Relaxed),
+        MESH_DROP_B.load(Ordering::Relaxed),
+        MESH_DROP_C.load(Ordering::Relaxed),
+        DRAWN.load(Ordering::Relaxed),
+        ids,
+    );
+}
+
 /// Dispatches run on the host so far.
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
@@ -5171,6 +5223,7 @@ impl State {
     /// assumed group budget) and queues the pass-through graphics draw in `self.mesh_batch`
     /// (flushed behind 1 batch barrier).
     fn run_mesh_emul(&mut self, list: &HostList, p: &HostPipeline, run: MeshEmulRun<'_>) -> bool {
+        mesh_drop_census();
         if self.target_views.is_empty()
             && self.depth_view.is_some_and(|d| skip_half_shadow_dsv(d.resource) || skip_no_shadow_dsv(d.resource))
         {
@@ -5357,6 +5410,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        mesh_drop_census();
         if self.masked_out() {
             return;
         }
@@ -5385,6 +5439,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             self.queried(list, false);
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            MESH_DROP_A.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
             return;
@@ -5416,6 +5471,8 @@ impl State {
                 DRAWN.fetch_add(1, Ordering::Relaxed);
             } else {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
+                MESH_DROP_B.fetch_add(1, Ordering::Relaxed);
+                mesh_drop_id(self.pipeline);
                 #[cfg(feature = "diagnostics")]
                 dropped(self.pipeline);
             }
@@ -5429,6 +5486,8 @@ impl State {
             once!("mesh dispatches: the host has no mesh shaders, they are dropped");
             self.queried(list, false);
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            MESH_DROP_C.fetch_add(1, Ordering::Relaxed);
+            mesh_drop_id(self.pipeline);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
             return;
@@ -7193,6 +7252,12 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            // An indirect mesh dispatch dropped for want of a host pipeline
+            // is the census's class A, as the direct one's.
+            if kind == MESH {
+                MESH_DROP_A.fetch_add(1, Ordering::Relaxed);
+                mesh_drop_census();
+            }
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -7372,6 +7437,8 @@ impl State {
             if ok {
                 DRAWN.fetch_add(1, Ordering::Relaxed);
             } else {
+                MESH_DROP_B.fetch_add(1, Ordering::Relaxed);
+                mesh_drop_id(self.pipeline);
                 why("mesh emulation failed");
             }
             return ok;
