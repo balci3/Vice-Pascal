@@ -1418,6 +1418,37 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   series-s-shadow.cmd). Forward-daylight foliage/pixel cost is NOT touched
   by this strike — that one needs the CARD_TIMES attribution run
   (series-s-atif.cmd) or the resolution A/B.
+- **E73 — S33b landed: `LARP_MESH_EMU_COMPACT` GPU stream compaction ported
+  (INDEXED deliberately not ported); build `2D7F8197` as `larp-compact.exe`
+  (2026-12-11 ~23:40 TR).** deepseek ported COMPACT from larp-nomesh-patch
+  (709 insertions / 13 deletions over mesh_emul.rs + draw.rs +
+  pipeline/host.rs; owner-verified: policy gate mesh_emul.rs:81-115 =
+  Off unless env `1` AND discrete NVIDIA; flush gate draw.rs:5237-5303 with
+  `use_compact` requiring a live compact pipeline, else the exact legacy
+  `barrier_batch_after` at :5302; replay selection :5353+; no hunk near
+  :2974 so #433 untouched; lower.rs/S4 untouched). Mechanism: semantic
+  (group_bytes!=0) emulated draws get a cs_5_1 prefix-sum compaction pass
+  writing culled-primitive indices into the ring's (previously idle) index
+  partition + a second DRAW_INDEXED_ARGUMENTS set in the same args slot
+  (stride 32→64, legacy words 0..20 preserved, unit-test-locked); replay
+  becomes DrawIndexedInstanced so culled triangles never reach the unpack
+  VS/IA. Fallbacks: capacity, missing pipeline, non-NVIDIA, Wine → legacy
+  replay; counters + one-time `mesh-emul compaction summary` prove it per
+  run. INDEXED not ported with reasons (needs a second unpack VS + PSO +
+  blob-cache key in larp-shader; unsafe fallback unprovable). Tests
+  larp-gpu 67/67 (5 new incl. HLSL cs_5_1 compile) + larp-shader 16/16 +
+  check 0. Deployed bin\larp-compact.exe (new file; 624FDCEC/8365B77E/
+  C5190FCC/58DA2FC3 all SHA-verified untouched); whitelist +
+  LARP_MESH_EMU_COMPACT; A/B vehicle `series-s-compact.cmd` (shadow preset
+  + COMPACT=1 on larp-compact.exe). Expect +3-10 ms on 9515-draw horizon
+  windows (their WFI gain we already have via the 512 ring); watch
+  alpha-blend edges for order-dependent shimmer (compaction reorders
+  live triangles within a draw); capacity-dominated summary ⇒ raise
+  LARP_MESH_EMUL_RING_MB. dxomg (Linux/Proton) case closed without code:
+  his blob head = his own starvation settings (texture 2 down + stream
+  budget 2500 + ped low + upgrades 2), his crash = vkd3d-proton family
+  (FG off + VKD3D_CONFIG=fault log asked); COMPACT safely falls back to
+  legacy under Wine.
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed

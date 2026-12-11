@@ -6,10 +6,12 @@
 //! mesh shaders allocate 0 bytes here.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
-use windows::core::Interface;
+use windows::core::{s, Interface};
 
 use crate::barriers::{
     ACCESS_COPY_DEST, ACCESS_INDEX_BUFFER, ACCESS_INDIRECT_ARGUMENT, ACCESS_SHADER_RESOURCE,
@@ -29,7 +31,17 @@ const SLICE_ALIGN_BYTES: u64 = 16;
 const VERTEX_SHARE_NUM: u64 = 4;
 const VERTEX_SHARE_DEN: u64 = 5;
 const SLOTS: u32 = 8192;
-const DRAW_ARGS_STRIDE_BYTES: u64 = 32;
+/// One argument set per ring slot: the title's `D3D12_DRAW_ARGUMENTS`
+/// (`0..16`) or the legacy indexed replay's `D3D12_DRAW_INDEXED_ARGUMENTS`
+/// (`0..20`), then the optional compaction pass's own indexed arguments at
+/// [`COMPACT_INDEX_ARGS_OFFSET`] (`32..52`). The two never overlap, so a
+/// semantic draw can fall back to its non-indexed arguments in place.
+const DRAW_ARGS_STRIDE_BYTES: u64 = 64;
+/// Byte offset of the compaction pass's `D3D12_DRAW_INDEXED_ARGUMENTS` inside
+/// one slot's argument set. Word 8 (`+32`) is the index count, seeded to zero
+/// and accumulated by the compact shader; word 9 (`+36`) is `InstanceCount`,
+/// seeded to one.
+pub(crate) const COMPACT_INDEX_ARGS_OFFSET: u64 = 32;
 const COUNTERS_STRIDE_BYTES: u64 = 16;
 const INDIRECT_GROUPS_DEFAULT: u32 = 512;
 
@@ -47,6 +59,337 @@ pub(crate) fn indirect_groups() -> u32 {
             .filter(|g| *g > 0)
             .unwrap_or(INDIRECT_GROUPS_DEFAULT)
     })
+}
+
+/// `LARP_MESH_EMU_COMPACT` policy. Off is the legacy, byte-for-byte path:
+/// the semantic draw replays every primitive slot non-indexed and the unpack
+/// VS sends the culled words off-screen. On adds one GPU stream-compaction
+/// dispatch per eligible draw, writing only live triangles into the ring's
+/// (otherwise idle) index partition and swapping the replay for
+/// `DrawIndexedInstanced`; 60-80% culled triangles then never enter IA/VS.
+///
+/// The mechanism is NVIDIA-validated (a discrete NVIDIA adapter is required;
+/// AMD's position guard is not part of it) and every draw it cannot take
+/// safely keeps the legacy replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompactPolicy {
+    Off,
+    NotNvidia,
+    On,
+}
+
+pub(crate) fn compact_policy_for(value: Option<&str>, nvidia: bool) -> CompactPolicy {
+    match value.map(str::trim) {
+        Some("1") if nvidia => CompactPolicy::On,
+        Some("1") => CompactPolicy::NotNvidia,
+        _ => CompactPolicy::Off,
+    }
+}
+
+pub(crate) fn compact_policy() -> CompactPolicy {
+    static POLICY: OnceLock<CompactPolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let nvidia = host().is_some_and(|h| h.is_discrete_nvidia());
+        let policy =
+            compact_policy_for(std::env::var("LARP_MESH_EMU_COMPACT").ok().as_deref(), nvidia);
+        match policy {
+            CompactPolicy::On => tracing::info!(
+                "mesh-emul compaction: enabled (LARP_MESH_EMU_COMPACT=1, discrete NVIDIA; \
+                 GPU-compacted DrawIndexedInstanced replay, legacy non-indexed fallback kept)"
+            ),
+            CompactPolicy::NotNvidia => tracing::info!(
+                "mesh-emul compaction: off (LARP_MESH_EMU_COMPACT=1 but the adapter is not a \
+                 discrete NVIDIA GPU; the validated legacy replay is used)"
+            ),
+            CompactPolicy::Off => tracing::info!(
+                "mesh-emul compaction: off (legacy non-indexed replay; set \
+                 LARP_MESH_EMU_COMPACT=1 on a discrete NVIDIA GPU to opt in)"
+            ),
+        }
+        policy
+    })
+}
+
+pub(crate) fn compact_enabled() -> bool {
+    compact_policy() == CompactPolicy::On
+}
+
+/// Why one emulated mesh draw could not take the compaction replay. Counted
+/// only while [`CompactPolicy::On`], so an off run records nothing.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CompactSkip {
+    /// A pipeline without the semantic group layout (`group_bytes == 0`):
+    /// the legacy scheme already draws a compacted index buffer.
+    Legacy,
+    /// The ring's index partition cannot hold every primitive slot's three
+    /// indices for this draw's group budget.
+    Capacity,
+    /// The compact compute pipeline could not be made on this device.
+    Pipeline,
+}
+
+static COMPACTED_DRAWS: AtomicU64 = AtomicU64::new(0);
+static SKIPPED_LEGACY: AtomicU64 = AtomicU64::new(0);
+static SKIPPED_CAPACITY: AtomicU64 = AtomicU64::new(0);
+static SKIPPED_PIPELINE: AtomicU64 = AtomicU64::new(0);
+static COMPACT_REPORTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Counts one draw's compaction outcome; after 2048 classified draws emits a
+/// one-time WARN summary so a run's log states how many draws compacted and
+/// why the rest fell back.
+pub(crate) fn note_compact(compacted: bool, skip: Option<CompactSkip>) {
+    let done = COMPACTED_DRAWS.fetch_add(u64::from(compacted), Ordering::Relaxed)
+        + u64::from(compacted);
+    let legacy = SKIPPED_LEGACY
+        .fetch_add(
+            u64::from(!compacted && matches!(skip, Some(CompactSkip::Legacy))),
+            Ordering::Relaxed,
+        )
+        + u64::from(!compacted && matches!(skip, Some(CompactSkip::Legacy)));
+    let capacity = SKIPPED_CAPACITY
+        .fetch_add(
+            u64::from(!compacted && matches!(skip, Some(CompactSkip::Capacity))),
+            Ordering::Relaxed,
+        )
+        + u64::from(!compacted && matches!(skip, Some(CompactSkip::Capacity)));
+    let pipeline = SKIPPED_PIPELINE
+        .fetch_add(
+            u64::from(!compacted && matches!(skip, Some(CompactSkip::Pipeline))),
+            Ordering::Relaxed,
+        )
+        + u64::from(!compacted && matches!(skip, Some(CompactSkip::Pipeline)));
+    let total = done + legacy + capacity + pipeline;
+    if total >= 2048 && !COMPACT_REPORTED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            "mesh-emul compaction summary (first {} draws): compacted={} fallback={} \
+             (legacy_indexed={}, capacity={}, pipeline={})",
+            total,
+            done,
+            legacy + capacity + pipeline,
+            legacy,
+            capacity,
+            pipeline,
+        );
+    }
+}
+
+/// Bytes of compacted indices a draw can ever emit: three `u32` per primitive
+/// slot of every claimed group.
+pub(crate) fn compact_needed_bytes(groups: u32, max_primitives: u32) -> Option<u64> {
+    u64::from(groups)
+        .checked_mul(u64::from(max_primitives))?
+        .checked_mul(12)
+}
+
+/// The compact dispatch's upper bound (one thread per primitive slot) and
+/// whether the slice can hold the worst case. `None` keeps the legacy replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CompactPlan {
+    pub(crate) total_prims: u64,
+    pub(crate) dispatch_groups: u32,
+}
+
+pub(crate) fn compact_plan(
+    groups: u32,
+    max_primitives: u32,
+    index_capacity: u64,
+) -> Option<CompactPlan> {
+    if groups == 0 || max_primitives == 0 {
+        return None;
+    }
+    let total_prims = u64::from(groups).checked_mul(u64::from(max_primitives))?;
+    let needed = compact_needed_bytes(groups, max_primitives)?;
+    if needed > index_capacity {
+        return None;
+    }
+    let dispatch_groups = u32::try_from(total_prims.div_ceil(128)).ok()?;
+    if dispatch_groups == 0 || dispatch_groups > 65_535 {
+        return None;
+    }
+    Some(CompactPlan {
+        total_prims,
+        dispatch_groups,
+    })
+}
+
+/// Phase-2.5 GPU stream compaction: scans the semantic scheme's packed
+/// primitive words (bit 31 = culled), performs a 128-thread groupshared
+/// prefix sum (1 atomic per 128 primitives) and writes only live triangles'
+/// non-indexed `SV_VertexID` triples into the slice's index partition while
+/// accumulating `D3D12_DRAW_INDEXED_ARGUMENTS.IndexCount` at
+/// `args[COMPACT_INDEX_ARGS_OFFSET]`.
+///
+/// The index values are the very ids the non-indexed replay would hand the
+/// unpack VS (`tri * 3 + corner`), so the existing unpack VS is unchanged:
+/// `SV_VertexID` recovers the same group/primitive/corner.
+const COMPACT_SOURCE: &str = r#"
+cbuffer CompactArgs : register(b0) {
+    uint max_primitives;
+    uint group_bytes;
+    uint max_compact_indices;
+};
+
+ByteAddressBuffer   mesh_out : register(t0);
+RWByteAddressBuffer args     : register(u0);
+RWByteAddressBuffer out_ind  : register(u1);
+
+groupshared uint sh_bits[4];
+groupshared uint sh_base;
+
+[numthreads(128, 1, 1)]
+void main(uint3 gtid : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+    // The prologue's non-indexed vertex count: 3 * (groups that fit) *
+    // written_prims. Words past it were never written this epoch and must
+    // not be scanned.
+    uint total_verts = args.Load(0);
+    uint total_prims = total_verts / 3u;
+    uint limit = (max_compact_indices / 3u) * 3u;
+    uint tri = gtid.x;
+    uint active = 0u;
+    if (tri < total_prims) {
+        uint g = tri / max_primitives;
+        uint p = tri - g * max_primitives;
+        int packed = asint(mesh_out.Load(g * group_bytes + p * 4u));
+        active = (packed >= 0) ? 1u : 0u;
+    }
+    if (tid < 4u) sh_bits[tid] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    uint word = tid >> 5u;
+    uint bit = 1u << (tid & 31u);
+    if (active != 0u) {
+        uint ignored;
+        InterlockedOr(sh_bits[word], bit, ignored);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (tid == 0u) {
+        uint total = countbits(sh_bits[0]) + countbits(sh_bits[1])
+                   + countbits(sh_bits[2]) + countbits(sh_bits[3]);
+        sh_base = 0u;
+        if (total > 0u) {
+            args.InterlockedAdd(32u, total * 3u, sh_base);
+            if (sh_base + total * 3u > limit) {
+                uint ignored;
+                args.InterlockedMin(32u, limit, ignored);
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (active != 0u) {
+        uint local_off = countbits(sh_bits[word] & (bit - 1u));
+        [unroll]
+        for (uint i = 0u; i < 3u; ++i) {
+            if (i < word) local_off += countbits(sh_bits[i]);
+        }
+        uint dst = sh_base + local_off * 3u;
+        if (dst + 3u <= limit) {
+            uint v0 = tri * 3u;
+            out_ind.Store3(dst * 4u, uint3(v0, v0 + 1u, v0 + 2u));
+        }
+    }
+}
+"#;
+
+pub(crate) struct CompactPipeline {
+    pub(crate) root: ID3D12RootSignature,
+    pub(crate) pso: ID3D12PipelineState,
+}
+
+// SAFETY: D3D12 root signatures and pipeline states are free-threaded.
+unsafe impl Send for CompactPipeline {}
+// SAFETY: as above.
+unsafe impl Sync for CompactPipeline {}
+
+/// The shared compaction compute pipeline, made on first eligible flush.
+pub(crate) fn compact_pipeline() -> Option<&'static CompactPipeline> {
+    static PIPE: OnceLock<Option<CompactPipeline>> = OnceLock::new();
+    PIPE.get_or_init(|| {
+        if !compact_enabled() {
+            return None;
+        }
+        match make_compact_pipeline() {
+            Some(p) => {
+                tracing::info!("mesh-emul compaction pipeline ready (cs_5_1 stream compaction)");
+                Some(p)
+            }
+            None => {
+                tracing::warn!(
+                    "mesh-emul compaction pipeline unavailable; every draw keeps the legacy \
+                     non-indexed replay"
+                );
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+fn make_compact_pipeline() -> Option<CompactPipeline> {
+    let h = host()?;
+    let root = crate::host::root_signature_from_params(
+        &h.device,
+        &[
+            crate::host::root_param_constants(0, 3),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+        ],
+    )
+    .ok()?;
+    let mut code: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+    let mut errors: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+    // SAFETY: the source and names live through the call; out pointers ours.
+    let compiled = unsafe {
+        D3DCompile(
+            COMPACT_SOURCE.as_ptr().cast(),
+            COMPACT_SOURCE.len(),
+            s!("mesh_emul_compact"),
+            None,
+            None,
+            s!("main"),
+            s!("cs_5_1"),
+            0,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(e) = compiled {
+        if let Some(errors) = errors {
+            // SAFETY: the blob's own bytes.
+            let text = unsafe {
+                std::slice::from_raw_parts(
+                    errors.GetBufferPointer().cast::<u8>(),
+                    errors.GetBufferSize(),
+                )
+            };
+            tracing::warn!(
+                "mesh-emul compaction shader did not compile: {}",
+                String::from_utf8_lossy(text)
+            );
+        }
+        tracing::warn!(error = %e, "mesh-emul compaction shader: D3DCompile failed");
+        return None;
+    }
+    let code = code?;
+    // SAFETY: the blob's bytes live until pipeline creation returns (D3D12
+    // copies the bytecode); the root signature is cloned into a
+    // `ManuallyDrop` so the description neither adds nor drops a reference.
+    unsafe {
+        let bytes =
+            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            },
+            ..Default::default()
+        };
+        let pso = h.device.CreateComputePipelineState(&desc).ok()?;
+        let _ = std::mem::ManuallyDrop::into_inner(desc.pRootSignature);
+        Some(CompactPipeline { root, pso })
+    }
 }
 
 /// Aligned VRAM byte partition for the unified mesh-emulation ring.
@@ -250,6 +593,9 @@ impl MeshEmulRing {
                 slots = SLOTS,
                 "mesh emulation: unified sub-allocated VRAM ring allocated"
             );
+            // State the compaction policy once per run (opt-in, NVIDIA-only,
+            // legacy replay whenever it is not taken).
+            let _ = compact_policy();
             Some(Self {
                 vertex_uav,
                 index_uav,
@@ -292,6 +638,12 @@ impl MeshEmulRing {
 
     pub(crate) fn args_uav(&self) -> &ID3D12Resource {
         &self.args_uav
+    }
+
+    /// Bytes of the shared index partition (the per-slice compaction capacity
+    /// cannot exceed it).
+    pub(crate) fn index_capacity_bytes(&self) -> u64 {
+        self.budget.index_bytes
     }
 
     /// Returns the D3D12 index buffer view covering `slice`'s disjoint index range.
@@ -432,6 +784,82 @@ impl MeshEmulRing {
         ];
         crate::barriers::buffers(list, &barriers, "mesh-emul batch-after");
     }
+
+    /// The barrier before a batch's compaction dispatches: the mesh compute's
+    /// packed primitive words (vertex partition) become compute-readable, and
+    /// its argument words (the non-indexed vertex count the compact shader
+    /// reads) are ordered UAV->UAV. The index partition is already UAV (the
+    /// semantic compute never writes it).
+    pub(crate) fn barrier_compact_before(&self, list: &HostList) {
+        let barriers = [
+            BarrierBuffer {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: self.vertex_uav.as_raw() as usize,
+                offset: 0,
+                size: u64::MAX,
+            },
+            BarrierBuffer {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+                resource: self.args_uav.as_raw() as usize,
+                offset: 0,
+                size: u64::MAX,
+            },
+        ];
+        crate::barriers::buffers(list, &barriers, "mesh-emul compact-before");
+    }
+
+    /// The barrier after a batch's compaction dispatches and before its
+    /// replays: the compacted index words and their `D3D12_DRAW_INDEXED_ARGUMENTS`
+    /// become indirect/index input, and the unpack VS reads the vertex words
+    /// the compact shader has finished scanning. The vertex partition was
+    /// moved UAV->SRV by [`Self::barrier_compact_before`].
+    pub(crate) fn barrier_compact_after(&self, list: &HostList) {
+        let barriers = [
+            BarrierBuffer {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+                resource: self.args_uav.as_raw() as usize,
+                offset: 0,
+                size: u64::MAX,
+            },
+            BarrierBuffer {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_VERTEX_SHADING],
+                access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+                resource: self.vertex_uav.as_raw() as usize,
+                offset: 0,
+                size: u64::MAX,
+            },
+            BarrierBuffer {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER],
+                resource: self.index_uav.as_raw() as usize,
+                offset: 0,
+                size: u64::MAX,
+            },
+        ];
+        crate::barriers::buffers(list, &barriers, "mesh-emul compact-after");
+    }
+}
+
+/// Seeds one argument set per slot: the title's `D3D12_DRAW_ARGUMENTS`
+/// (`VertexCount=0, InstanceCount=1`, used by the semantic non-indexed
+/// replay and as the legacy `D3D12_DRAW_INDEXED_ARGUMENTS` prefix) and the
+/// compaction pass's own indexed arguments at [`COMPACT_INDEX_ARGS_OFFSET`]
+/// (`IndexCount=0, InstanceCount=1`; the count is accumulated on GPU). The
+/// legacy prefix is exactly the bytes it always was (`0,1,0,0`), so with
+/// `LARP_MESH_EMU_COMPACT` unset nothing reads the added words.
+fn seed_args_reset(words: &mut [u32]) {
+    words.fill(0);
+    let stride = DRAW_ARGS_STRIDE_BYTES as usize / 4;
+    for slot in 0..SLOTS as usize {
+        let base = slot * stride;
+        words[base + 1] = 1;
+        // `COMPACT_INDEX_ARGS_OFFSET` is 32 bytes = 8 words; its
+        // `InstanceCount` is the second word.
+        words[base + (COMPACT_INDEX_ARGS_OFFSET as usize / 4) + 1] = 1;
+    }
 }
 
 /// Allocates the static `args_reset_src` (`[0, 1, 0, 0, 0, 0, 0, 0]` x `SLOTS`) and
@@ -455,11 +883,7 @@ fn make_reset_templates(
             ptr.cast::<u32>(),
             (budget.args_bytes / 4) as usize,
         );
-        words.fill(0);
-        for slot in 0..SLOTS as usize {
-            // DrawIndexedArguments: IndexCountPerInstance=0, InstanceCount=1, rest=0.
-            words[slot * (DRAW_ARGS_STRIDE_BYTES as usize / 4) + 1] = 1;
-        }
+        seed_args_reset(words);
         args_upload.Unmap(0, None);
 
         let mut cptr: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -585,7 +1009,7 @@ mod tests {
         let low_card = MeshEmulBudget::default_for_budget(Some(10 << 30));
         assert_eq!(low_card.vertex_bytes, 64 << 20);
         assert_eq!(low_card.index_bytes, 16 << 20);
-        assert_eq!(low_card.args_bytes, 256 << 10);
+        assert_eq!(low_card.args_bytes, 512 << 10);
         assert_eq!(low_card.counters_bytes, 128 << 10);
 
         let high_card = MeshEmulBudget::default_for_budget(Some(24 << 30));
@@ -683,5 +1107,106 @@ mod tests {
         // A bounded slice is a fraction of the ring, so several draws fit
         // before the wrap that starts a new epoch.
         assert!(wrapped_at.is_some_and(|w| w > 1), "expected batching, got {wrapped_at:?}");
+    }
+
+    #[test]
+    fn compact_policy_is_opt_in_and_nvidia_gated() {
+        assert_eq!(compact_policy_for(None, true), CompactPolicy::Off);
+        assert_eq!(compact_policy_for(Some("0"), true), CompactPolicy::Off);
+        assert_eq!(compact_policy_for(Some("true"), true), CompactPolicy::Off);
+        assert_eq!(compact_policy_for(Some("1"), true), CompactPolicy::On);
+        assert_eq!(compact_policy_for(Some(" 1 "), true), CompactPolicy::On);
+        // Opted in on a non-NVIDIA adapter: the validated legacy replay stays.
+        assert_eq!(compact_policy_for(Some("1"), false), CompactPolicy::NotNvidia);
+    }
+
+    #[test]
+    fn compact_plan_bounds_worst_case_indices_and_dispatch() {
+        // 2 groups x 64 primitive slots = 128 triangles = 384 indices = 1536 bytes.
+        let plan = compact_plan(2, 64, 1536).expect("fits");
+        assert_eq!(plan.total_prims, 128);
+        assert_eq!(plan.dispatch_groups, 1);
+        assert_eq!(compact_needed_bytes(2, 64), Some(1536));
+        // One byte short: the legacy replay.
+        assert_eq!(compact_plan(2, 64, 1535), None);
+        // Degenerate inputs never select compaction.
+        assert_eq!(compact_plan(0, 64, 512), None);
+        assert_eq!(compact_plan(2, 0, 512), None);
+        // One dispatch dimension cannot exceed 65,535 groups.
+        assert_eq!(compact_plan(65_535, 256, u64::MAX), None);
+        assert!(compact_plan(65_535, 1, u64::MAX).is_some());
+    }
+
+    #[test]
+    fn compact_shader_compiles_as_cs_5_1() {
+        let mut code = None;
+        let mut errors = None;
+        // SAFETY: the source and entry names live through the call; the
+        // output blobs are ours.
+        let made = unsafe {
+            D3DCompile(
+                COMPACT_SOURCE.as_ptr().cast(),
+                COMPACT_SOURCE.len(),
+                s!("mesh_emul_compact_test"),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        if let (Err(e), Some(errors)) = (&made, errors.as_ref()) {
+            // SAFETY: the blob's own bytes.
+            let text = unsafe {
+                std::slice::from_raw_parts(
+                    errors.GetBufferPointer().cast::<u8>(),
+                    errors.GetBufferSize(),
+                )
+            };
+            panic!(
+                "compact shader did not compile: {e}: {}",
+                String::from_utf8_lossy(text)
+            );
+        }
+        made.expect("cs_5_1");
+        assert!(code.is_some_and(|c| unsafe { c.GetBufferSize() } > 0));
+    }
+
+    #[test]
+    fn compact_argument_region_never_overlaps_the_legacy_arguments() {
+        // The title's / legacy replay's argument prefix is 20 bytes at 0.
+        const LEGACY_END: u64 = 20;
+        const INDEXED_END: u64 = COMPACT_INDEX_ARGS_OFFSET + 20;
+        assert!(LEGACY_END <= COMPACT_INDEX_ARGS_OFFSET);
+        assert!(INDEXED_END <= DRAW_ARGS_STRIDE_BYTES);
+        assert_eq!(DRAW_ARGS_STRIDE_BYTES % 4, 0);
+        assert_eq!(COMPACT_INDEX_ARGS_OFFSET % 4, 0);
+    }
+
+    #[test]
+    fn args_reset_seeds_both_argument_sets_per_slot() {
+        let mut words = vec![0u32; SLOTS as usize * (DRAW_ARGS_STRIDE_BYTES as usize / 4)];
+        seed_args_reset(&mut words);
+        let stride = DRAW_ARGS_STRIDE_BYTES as usize / 4;
+        // The legacy semantic/indirect arguments: VertexCount=0, InstanceCount=1.
+        assert_eq!(words[1], 1);
+        assert_eq!(words[0], 0);
+        // The compact argument set at +32 bytes: IndexCount=0, InstanceCount=1.
+        let compact = COMPACT_INDEX_ARGS_OFFSET as usize / 4;
+        assert_eq!(words[compact], 0);
+        assert_eq!(words[compact + 1], 1);
+        // The first set's other words and the gap between them stay zero.
+        for w in [2, 3, 4, 5, 6, 7] {
+            assert_eq!(words[w], 0, "legacy word {w}");
+        }
+        for w in compact + 2..stride {
+            assert_eq!(words[w], 0, "post-compact word {w}");
+        }
+        // Slot 1 repeats the same layout (strides never overlap).
+        assert_eq!(words[stride + 1], 1);
+        assert_eq!(words[stride + compact + 1], 1);
     }
 }

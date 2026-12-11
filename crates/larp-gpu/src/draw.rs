@@ -661,6 +661,15 @@ struct DeferredMeshDraw {
     /// nonzero draws non-indexed (the unpack VS walks the slice), zero replays
     /// the legacy indexed draw over the compacted index buffer.
     group_bytes: u32,
+    /// The semantic draw has this batch's compat/shader/capacity gate passed:
+    /// its replay reads the compact pass's index buffer and indexed arguments
+    /// instead of walking every primitive slot.
+    compact: bool,
+    /// The semantic scheme's primitive slots per group (the compact shader's
+    /// `max_primitives`) and the claimed groups' total primitive slots (the
+    /// compact dispatch's upper bound). Both zero when `compact` is false.
+    compact_max_primitives: u32,
+    compact_total_prims: u64,
 }
 
 // SAFETY: D3D12 COM interfaces are free-threaded; `State` is synchronized by `List`'s mutex.
@@ -5221,7 +5230,77 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
-        ring.barrier_batch_after(list);
+        // Compaction is all-or-nothing per batch: any eligible item needs the
+        // batch's compute words and args ordered once, then its index buffer
+        // becomes index input for the replays. With the flag off (or the
+        // pipeline unavailable) this is exactly the legacy path below.
+        let compact_on = crate::mesh_emul::compact_enabled();
+        let compact_pipe = if compact_on && batch.iter().any(|item| item.compact) {
+            crate::mesh_emul::compact_pipeline()
+        } else {
+            None
+        };
+        let use_compact = compact_pipe.is_some();
+        if compact_on {
+            for item in &batch {
+                if item.compact {
+                    if use_compact {
+                        crate::mesh_emul::note_compact(true, None);
+                    } else {
+                        crate::mesh_emul::note_compact(
+                            false,
+                            Some(crate::mesh_emul::CompactSkip::Pipeline),
+                        );
+                    }
+                } else if item.group_bytes == 0 {
+                    crate::mesh_emul::note_compact(
+                        false,
+                        Some(crate::mesh_emul::CompactSkip::Legacy),
+                    );
+                } else {
+                    crate::mesh_emul::note_compact(
+                        false,
+                        Some(crate::mesh_emul::CompactSkip::Capacity),
+                    );
+                }
+            }
+        }
+        if use_compact {
+            ring.barrier_compact_before(list);
+            crate::cardzones::own(list, "mesh emulation compact");
+            let pipe = compact_pipe.expect("checked");
+            // SAFETY: an open list; the ring's buffers live as long as the
+            // process and the root/PSO are live statics. The constants are the
+            // semantic scheme's group layout and the slice's index capacity.
+            unsafe {
+                list.list.SetComputeRootSignature(&pipe.root);
+                list.list.SetPipelineState(&pipe.pso);
+                for item in batch.iter().filter(|item| item.compact) {
+                    let consts = [
+                        item.compact_max_primitives,
+                        item.group_bytes,
+                        item.slice.index_bytes / 4,
+                    ];
+                    list.list
+                        .SetComputeRoot32BitConstants(0, 3, consts.as_ptr().cast(), 0);
+                    list.list
+                        .SetComputeRootShaderResourceView(1, item.slice.vertex_gpu);
+                    list.list
+                        .SetComputeRootUnorderedAccessView(2, item.slice.args_gpu);
+                    list.list
+                        .SetComputeRootUnorderedAccessView(3, item.slice.index_gpu);
+                    let groups = u32::try_from(item.compact_total_prims.div_ceil(128))
+                        .unwrap_or(u32::MAX)
+                        .min(65_535);
+                    if groups > 0 {
+                        list.list.Dispatch(groups, 1, 1);
+                    }
+                }
+            }
+            ring.barrier_compact_after(list);
+        } else {
+            ring.barrier_batch_after(list);
+        }
         self.mesh_ring_needs_uav_barrier = true;
         self.targets_used(list);
         #[cfg(feature = "diagnostics")]
@@ -5271,7 +5350,20 @@ impl State {
             }
             // SAFETY: an open list; `ring` buffers live as long as the process.
             unsafe {
-                if item.group_bytes != 0 {
+                if use_compact && item.compact {
+                    // Only live triangles: the compact pass's index buffer and
+                    // its indexed arguments (at the slot's second argument set).
+                    let ib_view = ring.index_buffer_view(&item.slice);
+                    list.list.IASetIndexBuffer(Some(&ib_view));
+                    list.list.ExecuteIndirect(
+                        &draw_sig,
+                        1,
+                        ring.args_uav(),
+                        item.slice.args_offset + crate::mesh_emul::COMPACT_INDEX_ARGS_OFFSET,
+                        None,
+                        0,
+                    );
+                } else if item.group_bytes != 0 {
                     list.list.ExecuteIndirect(
                         &inst_sig,
                         1,
@@ -5430,9 +5522,30 @@ impl State {
                 }
                 // The semantic scheme sizes the slice by whole group records
                 // (its index region stays idle; the allocator reserves the
-                // minimum slack there).
+                // minimum slack there). Under opt-in compaction the draw also
+                // reserves every primitive slot's three indices up front, so
+                // the compact pass can never clip a triangle.
+                let compact_plan = if emul.compact_compatible {
+                    crate::mesh_emul::compact_plan(
+                        x,
+                        emul.max_group_primitives,
+                        ring.index_capacity_bytes(),
+                    )
+                } else {
+                    None
+                };
                 let slice = if emul.group_bytes != 0 {
-                    ring.alloc_direct(&mut self.mesh_cursor, x, 1, 1, emul.group_bytes)
+                    ring.alloc_direct(
+                        &mut self.mesh_cursor,
+                        x,
+                        1,
+                        if compact_plan.is_some() {
+                            emul.max_group_primitives
+                        } else {
+                            1
+                        },
+                        emul.group_bytes,
+                    )
                 } else {
                     ring.alloc_direct(
                         &mut self.mesh_cursor,
@@ -5442,6 +5555,13 @@ impl State {
                         emul.vertex_stride,
                     )
                 };
+                // Belt and braces: a plan whose worst case the allocator did
+                // not actually grant falls back to the non-indexed replay.
+                let compact_plan = compact_plan.filter(|p| {
+                    p.total_prims
+                        .checked_mul(12)
+                        .is_some_and(|need| need <= u64::from(slice.index_bytes))
+                });
                 if !self.mesh_epoch_ready || slice.wrapped {
                     self.flush_mesh_batch(list);
                     ring.record_epoch_reset(list);
@@ -5490,6 +5610,13 @@ impl State {
                     slice,
                     card_name: crate::cardzones::pipeline(p),
                     group_bytes: emul.group_bytes,
+                    compact: compact_plan.is_some(),
+                    compact_max_primitives: if compact_plan.is_some() {
+                        emul.max_group_primitives
+                    } else {
+                        0
+                    },
+                    compact_total_prims: compact_plan.map_or(0, |p| p.total_prims),
                 });
 
                 let ps_stores = p.stages.iter().any(|s| {
@@ -5511,8 +5638,27 @@ impl State {
                 // fit); an oversized request clamps to the ring and wraps,
                 // isolating as the full-ring slice it then is.
                 let groups = crate::mesh_emul::indirect_groups().saturating_mul(max.max(1));
+                let compact_plan = if emul.compact_compatible {
+                    crate::mesh_emul::compact_plan(
+                        groups,
+                        emul.max_group_primitives,
+                        ring.index_capacity_bytes(),
+                    )
+                } else {
+                    None
+                };
                 let slice = if emul.group_bytes != 0 {
-                    ring.alloc_direct(&mut self.mesh_cursor, groups, 1, 1, emul.group_bytes)
+                    ring.alloc_direct(
+                        &mut self.mesh_cursor,
+                        groups,
+                        1,
+                        if compact_plan.is_some() {
+                            emul.max_group_primitives
+                        } else {
+                            1
+                        },
+                        emul.group_bytes,
+                    )
                 } else {
                     ring.alloc_direct(
                         &mut self.mesh_cursor,
@@ -5522,6 +5668,11 @@ impl State {
                         emul.vertex_stride,
                     )
                 };
+                let compact_plan = compact_plan.filter(|p| {
+                    p.total_prims
+                        .checked_mul(12)
+                        .is_some_and(|need| need <= u64::from(slice.index_bytes))
+                });
                 if !self.mesh_epoch_ready || slice.wrapped {
                     self.flush_mesh_batch(list);
                     ring.record_epoch_reset(list);
@@ -5583,6 +5734,13 @@ impl State {
                     slice,
                     card_name: crate::cardzones::pipeline(p),
                     group_bytes: emul.group_bytes,
+                    compact: compact_plan.is_some(),
+                    compact_max_primitives: if compact_plan.is_some() {
+                        emul.max_group_primitives
+                    } else {
+                        0
+                    },
+                    compact_total_prims: compact_plan.map_or(0, |p| p.total_prims),
                 });
 
                 let ps_stores = p.stages.iter().any(|s| {

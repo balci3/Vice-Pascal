@@ -520,6 +520,17 @@ pub(crate) struct MeshEmulPipeline {
     /// records]); the draw is then non-indexed and the unpack VS walks the
     /// slice. Zero replays the legacy indexed scheme.
     pub(crate) group_bytes: u32,
+    /// The semantic scheme's per-group primitive-slot count (`written_prims`):
+    /// the compact pass scans exactly these words per group. Zero on the
+    /// legacy scheme.
+    pub(crate) max_group_primitives: u32,
+    /// Whether the draw's unpack VS is the semantic one generated from
+    /// `MeshEmuInfo` (the only form whose packed words the compact pass and
+    /// the index replay below can read) **and** `LARP_MESH_EMU_COMPACT` is on
+    /// for a compatible adapter. Resolved once when the pipeline is made, so
+    /// the legacy path pays no per-draw policy lookup; always false on the
+    /// legacy scheme or with the flag unset/`0`.
+    pub(crate) compact_compatible: bool,
 }
 
 /// Shared lowered compute pipelines for emulated mesh shaders, keyed by `ms.hash`.
@@ -1394,6 +1405,8 @@ fn build_mesh_emul_pipeline(
             max_vertices: DEFAULT_MAX_VERTICES,
             max_primitives: DEFAULT_MAX_PRIMITIVES,
             group_bytes: emu_meta.as_ref().map_or(0, |m| m.group_bytes()),
+            max_group_primitives: emu_meta.as_ref().map_or(0, |m| m.max_primitives),
+            compact_compatible: emu_meta.is_some() && crate::mesh_emul::compact_enabled(),
         })),
         pso: draw_pso,
         root: draw_root,
