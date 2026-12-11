@@ -1202,6 +1202,53 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   Test: add `set LARP_PIPELINE_RETRY_WAIT_MS=32` to the pascal launcher;
   expect longest/99th to fall from ~3500/2930 ms to ≤~300 ms with a couple of
   pop-in draws at world entry, median unchanged.
+- **E66 — larp-nomesh-patch mined; stall-fix exe deployed; whitelist bug
+  caught; free win found in our OWN log (2026-12-11 ~18:10 TR).**
+  (a) Deployment: `bin\larp-pascal.exe` is now `58DA2FC3` (arena knob +
+  stall fix; 7F365588 lives in the zip backup); `LARP_PIPELINE_RETRY_WAIT_MS`
+  was MISSING from launch.ps1 $keep (only `LARP_PIPELINE_WAIT_MS` was there)
+  — added to live + pkg-v211, else the launcher would have swallowed the env
+  and the stall fix would never have been tested (same trap as the fullscreen
+  story). `series-s-pascal.cmd` now truly tests retry=32.
+  (b) Free win from our own play.log: the layer's advisor line says
+  `Yönetici PowerShell'de bir kez düzeltin: larp.exe nv-profile --mb 2048`
+  (extra.rs:236-262) — the NVIDIA driver shader-cache heap is small by
+  default and raising it to 2 GB cuts shader stutter; owner never ran it.
+  One-time admin command, zero code risk.
+  (c) https://github.com/cgz12345/larp-nomesh-patch (GPL-3.0, AI-built,
+  base f2d29fe, full patched source tree in repo) — portable levers we
+  LACK (grep: no RT_MISS/SKIP_SHADOW_MESH/AMBIENT_FLOOR/AMBIENT_SPECULAR/
+  DSP_REVERB in our crates; we DO have nv-profile from upstream):
+  1. `LARP_SKIP_SHADOW_MESH=far` — cascade-selective shadow-mesh skip
+     (keep near cascades 0-1, skip far 2+): -40.7 % of square depth-only
+     shadow draws, V100 measured 16-20→19-25 FPS native. Our knobs are
+     all-or-nothing (LARP_NO_SHADOWS / LARP_HALF_SHADOW). Direct GPU-bound
+     outdoors lever + C5 partial. TOP strike candidate.
+  2. `LARP_RT_MISS` (credited to cicicitroen/pascal-gtx10) — lower
+     ray-query sites as clean misses without DXR: eliminates 61 `0x80070057`
+     pipeline refusals and uninitialized-VRAM blue/white/rainbow specks.
+     Our play.log has ZERO 0x80070057 refusals (the 4 `refus*` hits are
+     benign: DLSS NGX, rpcrt4 policy, byteviews text) ⇒ our no-rt
+     replacement-shader path likely already covers this; LOWEST priority,
+     verify-only (C3 white speck probably has another source).
+  3. `LARP_AMBIENT_FLOOR` (0.15 cap, scene-adaptive `room_luma*0.25`,
+     min 0.01) + `LARP_AMBIENT_SPECULAR` (SSR fallback after CS_RayMiss)
+     — gated version of exactly our C2 problem (gate-less 0.35f constant,
+     WAR-ROOM:1472). Their ambient.rs is the blueprint for a gated port.
+  4. v0.6.2 memory-lifecycle safeguards — bounded retire/release of idle
+     buffer heaps under VRAM/commit pressure, 256 cache-only pipeline+shader
+     entries trimmed per pass when commit headroom <6 GiB, pending-retirement
+     counters in logs. Maps onto our retire-queue 73→2371 suspect (E65).
+  5. Smaller: `LARP_STREAM_PAUSE_RESERVE` (bounded 256 MiB prestream
+     reserve), `LARP_DSP_REVERB=0` (bypass heavy CPU reverb), DittoSR
+     alternative upscaler/FG (S22 artifact family is FSR+sharpening-driven),
+     `LARP_KEEP_GRAPHICS_PIPELINES` / warm-manifest (our retain path is
+     frozen — read-only comparison only).
+  Decision: these are STRIKES S28-S31 for the deepseek port lane (clone
+  their repo read-only, port gate-by-gate behind env knobs, legacy frozen,
+  local oracles vouch); nothing copied blind. Order: SKIP_SHADOW_MESH (biggest
+  ms win, isolated in draw path) → AMBIENT_FLOOR/SPECULAR (C2/night S23) →
+  memory-lifecycle (1080p VRAM ceiling) → RT_MISS (verify-only, lowest).
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
