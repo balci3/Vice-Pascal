@@ -910,6 +910,24 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   E52's diff). Backlog order: S21, then S18 washed beats, S16, S14, S15,
   launcher polish. Community: owner cleared to post the evidence pack
   (screenshots + this ledger); the fix stays local (no push, standing order).
+- **E55 — post-mortem recorded (2026-12-11).** `docs/post-mortem-body-loss.md`
+  (Turkish, owner-facing) closes the incident as a PROCESS account: mistakes
+  ranked by cost (distrusting the day-1 bisect boundary v1.7→v1.8; half-fixing
+  #433 at S20 — translation side gated, read side left; no constant-table
+  collision scan for 0x10A; wrong-theory swings S19/S12/S17/dispatch-drop/
+  multipass; bad oracles — sunset beat and screenshot-only verdicts; cache
+  theatre E40/v2.5.1; "translation byte-identical ≡ behaviour identical"
+  confusion; over-promising GOs; adopting the unverified E52 subagent
+  narrative), what worked (same-session bisect, rollback-exe and launcher
+  discipline, playable fallback always in pocket, census/blob-forensics/
+  precompile-count oracles, the ledger, no-push + exe backups, minimal fix),
+  the ideal route (boundary → boundary diff → grep every use of the new
+  constant → host_word branch order → one-line fix ≈ 1 day, 2-3 runs), and
+  the adopted rules (bisect boundary = crime scene; no mechanism no fix, no
+  oracle no GO; oracle hierarchy; grep every use of a gated constant; never
+  remove an unknown-purpose guard; read the cache key before blaming cache;
+  new root constant ⇒ collision scan; agent claims are not narrative until
+  field-verified). Pointer only; the doc is the note.
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
