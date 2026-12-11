@@ -1378,6 +1378,21 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   hotlist (PSO blobs are driver/GPU-specific ⇒ not portable; per-machine
   blob cache already self-heals), S34 lasting-bake cap (frame-corruption
   record), retire cap (queue drains; spike sat at its minimum).
+- **E71 — v2.12.1 final code drop: AUTO-LITE (registry VRAM detection in
+  play.ps1, launcher-only, zero Rust risk) (2026-12-11 ~21:40 TR).**
+  Mechanism: `PLAY.cmd` (Series S) now reads the primary adapters'
+  `HardwareInformation.qwMemorySize` (HKLM Class 4d36e968…, up to 16
+  subkeys, max taken) — WMI's `AdapterRAM` was rejected because it wraps
+  at 4 GB; detected < 7000 MB ⇒ auto stack `LARP_SKIP_SHADOW_MESH=1` +
+  `LARP_HALF_SHADOW=1` with a console line (`auto-lite ON: detected N MB …`)
+  so players on 6 GB cards get the lite preset without knowing the flag;
+  `-Lite` still forces it; Series X path untouched; ≥ 7 GB cards keep the
+  standard preset. Field-verified on the owner's machine: detection read
+  **11264 MB ⇒ auto-lite OFF (correct)**; PowerShell parser 0 errors.
+  Zip re-cut: Vice-Pascal-2.12.1.zip 79 295 693 B SHA8 E05D6A60 (Desktop,
+  owner swaps the release asset). No Rust changes ⇒ no rebuild, no
+  translation-key rotation, exe stays 1018F89C; repo tag v2.12.1 unchanged
+  (pkg launcher ships only in the zip, not the repo tree).
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
