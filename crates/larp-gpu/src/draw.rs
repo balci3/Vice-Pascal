@@ -2964,7 +2964,14 @@ impl State {
             return 0;
         }
         // Added to the row of every other user-data read (`USER_ZERO`, #433).
-        if kind == USER_ZERO {
+        // The code is shared with `USER_MESH_MAX_VERTS` (both `0x10A`): the
+        // emulated mesh shader is a compute program and reads it as its ring
+        // slice's capacity (the branch below), a pixel program as the host's
+        // zero. Answering 0 to the compute program gave every group a slice of
+        // capacity 0, so no group claimed one and every emulated mesh draw was
+        // submitted with no vertices/indices: the character bodies lost since
+        // v1.8 with every toggle off (the draw still runs and is counted).
+        if kind == USER_ZERO && !compute {
             return 0;
         }
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
