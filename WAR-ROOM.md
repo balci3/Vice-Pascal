@@ -1478,6 +1478,23 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   (pipeline/host.rs:1405-1406 vs lower.rs:2789-2798) ⇒ ring wraps twice as
   often — next strike if P=0. Deployed bin\larp-invent.exe (new file),
   whitelist + LARP_MESH_EMU_MEMO (live CNF), A/B vehicle series-s-memo.cmd.
+- **E75 — memo FIELD VERDICT: hits=0 (0 %) = inert by measurement; the
+  owner's "one notch better" feel was his OWN settings change, not the
+  memo; S35 (tight ring reserve) launched (2026-12-12 ~00:50 TR).**
+  play.log (memo run, 19:17-19:38): `mesh-emul memo summary` windows all
+  `0 hits / 8192 misses, cumulative 0 %` ⇒ no bit-identical compute binds
+  within a batch in preset scenes; gate stays (zero cost when off), NOT
+  preset material. The same log's settings line shows the owner moved to
+  `resolution=1280x720 + upscaler_mode=native + taa=0 + frame_rate=60` —
+  THAT is the smoothness he felt (720p native + no TAA pass + uncapped);
+  honesty over credit. The 2 `device removed` grep hits are the benign
+  byteviews explainer text; the 349 ERROR-hits are the known quad-mask
+  WARN family; no crash in the run (owner: "çok çökme falan olmadı").
+  Next strike S35 = the inventor's queued finding: legacy slice reserve
+  ≈2× the shader's proven write (host.rs:1405-1406 vs lower.rs:2789-2798)
+  ⇒ ring wraps twice as often ⇒ flush/barrier/epoch resets double ⇒ the
+  512-batch gain erodes in the field; fix gated as
+  LARP_MESH_EMU_TIGHT_RESERVE with a wraps/flushes oracle.
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
