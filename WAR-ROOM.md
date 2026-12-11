@@ -1149,6 +1149,28 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   limited to what the LOCAL oracles can vouch for (build + tests + both-key
   precompile); any change that cannot be proven locally is deferred to a
   strike, not shipped blind.
+- **E64 — first Pascal-80% lever landed (owner walking, full-authority E63):
+  the texture-event upload arena is now `LARP_TEXTURE_UPLOAD_MB`-sized
+  (default 32 MiB = byte-identical unless set) (2026-12-11 ~16:20 TR).**
+  Mechanism found by reading (not guesswork): `texevents.rs` `ARENA` was a
+  fixed `32 << 20` (line 110); `Queue::cut` (line ~1058) recreates the whole
+  arena as a NEW upload buffer whenever a cut overflows it — a driver call +
+  lock each time — which under heavy streaming (7k-draw beats) turns into
+  upload-buffer churn and is a direct "textures load late" pressure point.
+  Change: `arena_mib()` reads `LARP_TEXTURE_UPLOAD_MB` once (clamp 8..512),
+  `arena_bytes()` feeds `make_upload` and `cut`; default 32 keeps today's
+  behaviour exactly. `larp-gpu`-only change ⇒ OUTSIDE the translation cache
+  key ⇒ no precompile needed; verified: cargo check EXIT=0, cargo test
+  16/16, build SHA `7F365588`, deployed as `bin\larp-pascal.exe` (new file;
+  `larp.exe` 624FDCEC and `larp-census.exe` 8365B77E untouched, zip backup
+  made). `launch.ps1` $keep whitelist extended with `LARP_TEXTURE_UPLOAD_MB`
+  (live CNF + pkg-v211). Test vehicle: `series-s-pascal.cmd` = isolateB
+  toggles (SEM=0 INTERP=1 MULT=0, the owner's best-feeling config) + 128 MiB
+  arena + borderless on `larp-pascal.exe`. Oracle on the owner's relief run:
+  texture pop-in and the `texture events per frame` / drain window at the
+  same beat vs `series-s-isolateB`, plus fps. GTX_EDITION.md documents it
+  (E63 contract: only what local oracles can vouch for; this is a single
+  knob, tuned after the owner compares).
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed

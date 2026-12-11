@@ -9,6 +9,7 @@ Experimental fork of `larp` focused on bringing up **non-RT / non-Mesh-Shader GP
 - **Launchers.** `play-stable.cmd` = the verified playable configuration (legacy interpolation + legacy semantic path). `play-experimental.cmd` = the new semantic / native-interp / multipass path (artifacts tracked, see below). `precompile.cmd` warms the pipeline cache offline before first play. `series-s-isolateA/B.cmd` isolate single toggles for v2.11.1 verification.
 - **Rollback.** `bin\larp-v210.exe` is the previous field-verified build; copy it over `bin\larp.exe` to roll back.
 - **Display mode.** `Alt+Enter` toggles borderless fullscreen in game (the layer owns the key; DXGI's own is disabled); `LARP_DISPLAY_MODE=borderless|windowed` sets it at start and the shipped launchers start borderless. The swap chain keeps the title's output size and stretches to the window, so borderless fills the monitor without bars.
+- **Pascal streaming tuning (E64, experimental).** The texture-event upload arena was a fixed 32 MiB; under heavy streaming a full arena is recreated as a new upload buffer (driver call + churn), pressuring texture loading. `LARP_TEXTURE_UPLOAD_MB` (8..512) now sizes it; default 32 MiB keeps today's behaviour. `series-s-pascal.cmd` ships it at 128 MiB with the legacy-scheme + native-interp toggles on `larp-pascal.exe` (existing exes untouched; rollback is `bin\larp-v210.exe`).
 
 ### Known issues (v2.11)
 
