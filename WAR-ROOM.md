@@ -1606,6 +1606,23 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   the release are untouched; S37 stays out of v2.13 until a fix agent
   proves the first-reset path on real hardware. Hitch röntgen (E79) is
   unaffected and re-runs clean without the share flag.
+- **E82 — FIELD VICTORY: the LSFG chain + tight reserve CLOSE the
+  fluctuation fronts; v2.12.2 packaged (2026-12-12 ~01:40 TR).** Owner ran
+  the corrected cmds on the daytime town horizon (the old worst case):
+  hitch run **14 fps / 69.2 ms, %1 low 95.4 ms, longest 95.5 ms**; tight
+  run **15 fps / 66.6 ms, longest 320 ms** — versus 8-11 fps and
+  617-2120 ms longest before. Flat cyan histogram, GPU 99-100 %, title
+  14-15 + LSFG ×2 = ~30 presented, owner: "oyun baya oynanıyor". The
+  winning chain: 720p output + internal FSR scale 1 + internal FG OFF +
+  LS FSR scale + LSFG 3.1 ×2 perf mode + tight reserve + shadow far.
+  Packaged as v2.12.2: pkg exe = larp-tight C8CEE5AC (quarantined epoch
+  code NOT shipped), play.ps1 preset += LARP_MESH_EMU_TIGHT_RESERVE=1,
+  INSTALL §4c = the LSFG chain recipe + the upscaler-off poison warning;
+  zip 79 315 152 B SHA8 F161E158 on the Desktop for the owner's asset
+  swap; release branch + tag v2.12.2 pushed. Hitch röntgen lines from the
+  hitch run were lost to the play.log rewrite trap again (owner ran epoch
+  after) — next hitch run must copy the log immediately; the daytime
+  verdict stands on the overlay numbers.
 - **E76 — S35 landed: tight ring reservation `C8CEE5AC` as `larp-tight.exe`;
   police-scene discrimination protocol armed (2026-12-12 ~01:20 TR).**
   deepseek corrected the finding while fixing it: 256 = D3D12 spec

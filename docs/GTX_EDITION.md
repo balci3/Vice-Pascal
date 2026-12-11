@@ -2,6 +2,13 @@
 
 Experimental fork of `larp` focused on bringing up **non-RT / non-Mesh-Shader GPUs** (tested on **NVIDIA GeForce GTX 1080 Ti 11 GB, Pascal, FL 12_1**) and adding general stutter, VRAM, and frame-pacing optimizations that also benefit RTX 20/30/40/50 cards.
 
+## v2.12.2 (2026-12-12) — the smooth-chain release
+
+- **Field-verified smooth chain.** 720p output + internal FSR at scale 1 + internal frame generation OFF + Lossless Scaling (LSFG 3.1 ×2, performance mode) + the tight ring reserve measured **14-15 rendered fps with a 95 ms worst frame** on the daytime town horizon of a GTX 1080 Ti — the same view previously spiked to 2 s. INSTALL.md §4c carries the recipe and the rule: one spatial upscaler and one frame generator per chain.
+- **Tight ring reserve by default** (`LARP_MESH_EMU_TIGHT_RESERVE=1` in PLAY.cmd): legacy mesh-emulation slices are sized by the emitter's proven write ceiling instead of the D3D12 spec maxima, halving ring wraps and flush resets.
+- **Never set the upscaler fully off:** the title's FSR4 shipping configuration asserts on non-1080p outputs and crashes; use FSR scale 1 / native mode instead.
+- Shipped executable `C8CEE5AC` (includes the shadow-skip family, stall cap, upload arena, tight reserve; the quarantined epoch-share experiment is NOT in this build).
+
 ## v2.12 (2026-12-11) — the playable Pascal preset, one-click install
 
 - **Field-verified playable.** With the S28 preset (`LARP_SKIP_SHADOW_MESH=far`, 128 MiB upload arena, 32 ms pipeline retry cap) a GTX 1080 Ti runs the open world at **22 fps / 45 ms** outdoors (10 fps / 95 ms without the shadow skip), 16-22 fps indoors, **16 fps at night**; %1-low frame time fell from 1855 ms to 418 ms in the same scenes. `PLAY.cmd` ships exactly this preset.
