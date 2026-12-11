@@ -1002,6 +1002,38 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   The C run (multipass isolation) is deliberately dropped: every one of the
   2451 semantic MS cache records has threads=maxv=maxp=128 ⇒
   fold≡materialize (H7 inert).
+- **E58 — A/B isolation runs: both show the close-up speckle family; the
+  mid-distance mosaic/magenta family is absent in BOTH ⇒ it is tied to
+  MULTIPASS; the close-up speckles are likely settings/upscaler noise, not a
+  scheme bug (new strike S22) (2026-12-11 ~15:00 TR).** Owner ran
+  `series-s-isolateA` (SEM=1,INTERP=0,MULT=0) and `series-s-isolateB`
+  (SEM=0,INTERP=1,MULT=0) on `larp-census.exe` through the officers,
+  coffee-shop and office beats. A: 16-43 fps with in-game compile stutter
+  (overlay `derleniyor 1 şimdi`); B: 25-44 fps, smoother (owner's feel
+  agrees). Both: black speckle dots on skin/cloth at close zoom (pink shirt,
+  orange-jumpsuit face), hair-card needles at silhouettes, red/cyan fringing
+  on high-contrast edges; B also showed two needle spikes from a glove.
+  NEITHER shows the E54-default mid-distance checkerboard/magenta family.
+  Reading: (i) the mid-distance family needs MULTIPASS — the only toggle
+  absent from both A and B but present in default ⇒ M4 (the multipass
+  cnt/export path, `lower.rs:6436-6450`, `14640-14749`) PROMOTED; the
+  isolating run is D (SEM=0,INTERP=0,MULT=1); (ii) the close-up speckle
+  family appears in both schemes ⇒ toggle-independent ⇒ most likely the
+  title settings + upscale chain (settings.ini as logged: 1280x720, FSR
+  balanced + sharpening 0.3, frame generation 2x, ped_max_texture_quality
+  low, lod/tex_lod scales 0.25, hair budget low) = cosmetic noise at close
+  zoom, candidate strike S22, NOT a translation regression; the E54 legacy
+  'clean' verdict stands for its mid-distance framing. B-run play.log:
+  census B=0 C=0 drawn growing; one `buffer view: not on an element of its
+  host copy, left null` warn (descriptor, once per kind — watched); RT walk
+  warns (known family); no refusals. Note: launch.ps1 rewrites play.log per
+  launch, so the A-run log was overwritten by B — future paired runs should
+  copy the log between launches. Release decision (owner): package NOW with
+  legacy as the default entry (A/B/default launchers as experimental) plus a
+  recommended-settings note (ped textures medium, tex_lod 1.0, sharpening
+  0.15 — softens family (i), zero code risk); owner tests the package to
+  their own standard, distribution after their green light; D run + the M4
+  fix ship as fast-follow v2.11.1.
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
