@@ -7,6 +7,7 @@
 
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -1191,6 +1192,27 @@ fn get_or_build_mesh_emul_cs(
     Some(Arc::clone(entry))
 }
 
+/// Counts of the semantic unpack plan's input feeds across this process's
+/// emulated-mesh pipeline creation attempts: out-of-band instrumentation of
+/// [`larp_shader::emit::unpack_vertex_shader`]'s [`PlanFeedStats`], printed by
+/// `larp precompile` (`plan-feed census: ...`). It changes no plan or DXIL.
+static PLAN_FEED_PIPELINES: AtomicU64 = AtomicU64::new(0);
+static PLAN_FEED_MISFED: AtomicU64 = AtomicU64::new(0);
+static PLAN_FEED_ROW_ALIAS: AtomicU64 = AtomicU64::new(0);
+static PLAN_FEED_ZERO: AtomicU64 = AtomicU64::new(0);
+
+/// One line for the precompile run's end: how many emulated-mesh pipelines had
+/// at least one input fed by a register alias or by nothing.
+pub fn plan_feed_summary() -> String {
+    format!(
+        "plan-feed census: pipelines={} misfed={} row_alias={} zero={}",
+        PLAN_FEED_PIPELINES.load(Ordering::Relaxed),
+        PLAN_FEED_MISFED.load(Ordering::Relaxed),
+        PLAN_FEED_ROW_ALIAS.load(Ordering::Relaxed),
+        PLAN_FEED_ZERO.load(Ordering::Relaxed),
+    )
+}
+
 /// Builds a dual Compute (lowered mesh shader, deduplicated per `ms.hash`) +
 /// Graphics (pass-through VS + original PS) pipeline pair for GPUs without
 /// hardware mesh shader support.
@@ -1258,7 +1280,25 @@ fn build_mesh_emul_pipeline(
                 meta,
                 (!ps_bytes.is_empty()).then_some(ps_bytes),
             ) {
-                Ok(vs) => vs,
+                Ok((vs, feed)) => {
+                    // Out of band: the plan and `vs` are exactly what the
+                    // unpack shader emits without these counters.
+                    PLAN_FEED_PIPELINES.fetch_add(1, Ordering::Relaxed);
+                    PLAN_FEED_ROW_ALIAS.fetch_add(feed.row_alias as u64, Ordering::Relaxed);
+                    PLAN_FEED_ZERO.fetch_add(feed.zero as u64, Ordering::Relaxed);
+                    if feed.row_alias + feed.zero > 0 {
+                        PLAN_FEED_MISFED.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            ?shaders,
+                            "mesh-emul plan-feed: semantic={} row_alias={} zero={} feeds={:?}",
+                            feed.semantic,
+                            feed.row_alias,
+                            feed.zero,
+                            feed.details
+                        );
+                    }
+                    vs
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh-emul unpack vertex shader: refused");
                     return None;

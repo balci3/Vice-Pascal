@@ -218,6 +218,36 @@ pub struct MeshOutput {
     pub dword_offset: u32,
 }
 
+/// How the semantic unpack plan fed a pixel shader's inputs, counted at
+/// pipeline creation: a matched mesh output by semantic (`kind`, `index`,
+/// name), a register alias (the same row/column under a different name), or
+/// nothing (`OutputSource::Zero`). Out of band: the plan and the emitted DXIL
+/// are the same as without it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanFeedStats {
+    /// Pixel shader inputs the plan considered (kinds 0 and 3..=7).
+    pub inputs: usize,
+    /// Inputs fed by the mesh output of the same semantic.
+    pub semantic: usize,
+    /// Inputs fed by a mesh output at the same register row/column but under
+    /// another semantic name.
+    pub row_alias: usize,
+    /// Inputs fed nothing.
+    pub zero: usize,
+    /// Up to 8 misfed inputs, as `NAME#index<-SOURCE#index(rowN)` (row alias)
+    /// or `NAME#index<-ZERO`.
+    pub details: Vec<String>,
+}
+
+impl PlanFeedStats {
+    fn detail(&mut self, text: String) {
+        const MOST: usize = 8;
+        if self.details.len() < MOST {
+            self.details.push(text);
+        }
+    }
+}
+
 /// Memory layout and metadata emitted by an emulated mesh compute shader
 /// (`LARP_MESH_SEMANTIC`). One group's slice of the ring:
 ///
@@ -291,7 +321,7 @@ struct UnpackOutput {
 pub fn unpack_vertex_shader(
     emu: &MeshEmuInfo,
     ps_dxil: Option<&[u8]>,
-) -> Result<Vec<u8>, ShaderError> {
+) -> Result<(Vec<u8>, PlanFeedStats), ShaderError> {
     if emu.max_vertices == 0 || emu.max_primitives == 0 {
         return Err(ShaderError::Unsupported {
             offset: 0,
@@ -299,7 +329,7 @@ pub fn unpack_vertex_shader(
         });
     }
 
-    let plan = build_output_plan(emu, ps_dxil)?;
+    let (plan, feed) = build_output_plan(emu, ps_dxil)?;
 
     let mut s = Shader::new(false);
     s.inputs = vec![SigElement {
@@ -532,14 +562,15 @@ pub fn unpack_vertex_shader(
         }
     }
     s.m.terminate(draw_bb, Term::Ret);
-    Ok(s.finish())
+    Ok((s.finish(), feed))
 }
 
 fn build_output_plan(
     emu: &MeshEmuInfo,
     ps_dxil: Option<&[u8]>,
-) -> Result<Vec<UnpackOutput>, ShaderError> {
+) -> Result<(Vec<UnpackOutput>, PlanFeedStats), ShaderError> {
     let mut plan = Vec::new();
+    let mut feed = PlanFeedStats::default();
     let mut occupied: BTreeMap<u32, u8> = BTreeMap::new();
     let mut next_row: u32 = 0;
 
@@ -599,6 +630,27 @@ fn build_output_plan(
                 }
                 _ => OutputSource::Zero,
             };
+            feed.inputs += 1;
+            match &src {
+                OutputSource::Zero => {
+                    feed.zero += 1;
+                    feed.detail(format!("{}#{}<-ZERO", pi.name, pi.index));
+                }
+                OutputSource::Vertex { .. } | OutputSource::Prim { .. } => {
+                    if semantic_match {
+                        feed.semantic += 1;
+                    } else {
+                        feed.row_alias += 1;
+                        if let Some(o) = found {
+                            let row = o.row.map_or(u32::MAX, |r| r);
+                            feed.detail(format!(
+                                "{}#{}<-{}#{}(row{})",
+                                pi.name, pi.index, o.name, o.index, row
+                            ));
+                        }
+                    }
+                }
+            }
 
             let ps_interp = ps_interps
                 .iter()
@@ -701,7 +753,7 @@ fn build_output_plan(
         });
     }
 
-    Ok(plan)
+    Ok((plan, feed))
 }
 
 /// The mesh output feeding the pixel input `pi`: by semantic (kind, index,
@@ -836,6 +888,113 @@ mod tests {
         let (output, primitive, exact) = find_mesh_output(&emu, &pi).unwrap();
         assert!(primitive && exact);
         assert_eq!(output.dword_offset, 7);
+    }
+
+    #[test]
+    fn plan_feed_classifies_semantic_row_alias_and_zero() {
+        use super::super::container::{Psv, build, psv, signature};
+        let input = |name: &str, index: u32, kind: u8, row: u32, cols: u8| SigElement {
+            name: name.into(),
+            index,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(row),
+            col: 0,
+            cols,
+            usage: (1u8 << cols) - 1,
+            half: false,
+        };
+        // The mesh writes a position, TEXCOORD#0 at row 1 and TEXCOORD#2 at
+        // row 2. The pixel shader below reads TEXCOORD#0 by name (SEMANTIC),
+        // NORMAL#0 at row 2 (ROW_ALIAS: TEXCOORD#2 sits in that register) and
+        // POSITION#1 at row 7 (ZERO: no mesh output there).
+        let emu = MeshEmuInfo {
+            threads: 128,
+            max_vertices: 128,
+            max_primitives: 128,
+            vertex_dwords: 8,
+            prim_dwords: 0,
+            vertex_outputs: vec![
+                MeshOutput {
+                    name: "SV_Position".into(),
+                    index: 0,
+                    kind: 3,
+                    comp: 9,
+                    interp: 4,
+                    row: Some(0),
+                    col: 0,
+                    cols: 4,
+                    dword_offset: 0,
+                },
+                MeshOutput {
+                    name: "TEXCOORD".into(),
+                    index: 0,
+                    kind: 0,
+                    comp: 9,
+                    interp: 2,
+                    row: Some(1),
+                    col: 0,
+                    cols: 2,
+                    dword_offset: 4,
+                },
+                MeshOutput {
+                    name: "TEXCOORD".into(),
+                    index: 2,
+                    kind: 0,
+                    comp: 9,
+                    interp: 2,
+                    row: Some(2),
+                    col: 0,
+                    cols: 2,
+                    dword_offset: 6,
+                },
+            ],
+            prim_outputs: Vec::new(),
+        };
+        let inputs = [
+            input("SV_Position", 0, 3, 0, 4),
+            input("TEXCOORD", 0, 0, 1, 2),
+            input("NORMAL", 0, 0, 2, 2),
+            input("POSITION", 1, 0, 7, 3),
+        ];
+        let isg = signature(&inputs, true);
+        let psv0 = psv(&Psv {
+            stage: 0,
+            flag: false,
+            inputs: &inputs,
+            outputs: &[],
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+        });
+        let ps = build(&[(b"ISG1", &isg), (b"PSV0", &psv0)]);
+
+        let (plan, feed) = build_output_plan(&emu, Some(&ps)).expect("plan");
+        assert_eq!(feed.inputs, 4);
+        assert_eq!(feed.semantic, 2);
+        assert_eq!(feed.row_alias, 1);
+        assert_eq!(feed.zero, 1);
+        assert_eq!(plan.len(), 4);
+        assert!(
+            feed.details.iter().any(|d| d == "NORMAL#0<-TEXCOORD#2(row2)"),
+            "details: {:?}",
+            feed.details
+        );
+        assert!(
+            feed.details.iter().any(|d| d == "POSITION#1<-ZERO"),
+            "details: {:?}",
+            feed.details
+        );
+
+        // The statistics travel through the shader build untouched; the VS is
+        // built from the same plan the counters describe.
+        let (vs, unpacked) = unpack_vertex_shader(&emu, Some(&ps)).expect("unpack");
+        assert_eq!(unpacked, feed);
+        assert!(!vs.is_empty());
     }
 
     #[test]

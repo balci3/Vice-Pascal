@@ -81,6 +81,9 @@ pub fn pipelines(jobs: usize) -> Result<Done, String> {
     });
 
     super::blobs::end();
+    // The plan-feed meter is out of band (it never changed a plan or a DXIL);
+    // printed here so it sits beside the run's final line.
+    println!("{}", super::host::plan_feed_summary());
     let [made, loaded, passed] = counts();
     Ok(Done {
         pipelines: todo.len(),

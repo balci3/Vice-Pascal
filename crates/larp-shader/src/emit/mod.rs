@@ -128,7 +128,7 @@ pub use lower::{
     host_emulates_mesh, host_nvidia, host_supports_barycentrics, host_uses_wave32,
     set_host_barycentrics, set_host_emulates_mesh, set_host_max_wave, set_host_nvidia,
 };
-pub use mesh_vs::{MeshEmuInfo, MeshOutput, unpack_vertex_shader};
+pub use mesh_vs::{MeshEmuInfo, MeshOutput, PlanFeedStats, unpack_vertex_shader};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE,
