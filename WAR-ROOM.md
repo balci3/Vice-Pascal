@@ -1544,6 +1544,34 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   A/B vehicle series-s-epoch.cmd (lsfg chain + share, larp-epoch.exe).
   K3 (180→20 host lists, 4-6 ms) remains queued behind the owner's A/B
   results; v2.13 will collect whatever survives the field.
+- **E79 — S38 pascalvodka mine landed: `LARP_HITCH_MS` röntgen +
+  `LARP_AGILITY` görünürlük/test; build `577B960D` = `bin\larp-next.exe`
+  (the everything build) (2026-12-12 ~10:30 TR).** Hitch port (host.rs
+  12863-12961, owner-verified: off ⇒ zero counter reads, byte-inert;
+  per-gap WARN with preparing/card-wait/copyback/other + pipelines-made-
+  on-waiting-title + being-made-now — the E69 spike family's surgical
+  attribution tool, replaces the clunky CARD_TIMES recipe); agility: the
+  runtime SELECTOR already existed in our fork (apps/larp/src/agility.rs
+  c3f96fc) — S38 added the owner-visible startup INFO naming the chosen
+  runtime + pure tested pick() (off/no-file/invalid ⇒ Windows own D3D12,
+  else the Agility version beside the exe; OS version never read when
+  Agility is chosen); tests larp-gpu 77/77 + larp 28/28 + shader 16/16.
+  Design notes received: async PSO (OceanDrive lineage — only non-lasting
+  depth-tested colored geometry may go async, depth-only/shadow MUST stay
+  sync or shadow caches bake wrong; gate behind a world-loaded flag;
+  PRECONDITION = port the ≥50 ms stall telemetry first, else the class
+  choice is a guess) and list-merge (their 152→78 lists: prelude
+  coalescing + barrier-only fold + title-tail append; our send_lists is
+  already one ExecuteCommandLists so the win is host-list count; hazards
+  = allocator lifetime across merged lists + set_again state continuity
+  at draw.rs:2964-2978; separate gate LARP_LIST_MERGE). v2.13 candidate
+  shelf: post-process shader toggles (DOF/vignette/aim_vignette/dark_edges/
+  heat_haze, 0.5-2 ms), ambient-live.txt (C2), drivercache DXCache trimmer
+  (settle-hitch/RAM), keep-world-load (world-entry 2-8 s, VRAM risk on
+  11 GB), sendprep overlap (≤1.29 ms), sweepfree/cardwatch, FG turn-reset.
+  Vehicles: series-s-hitch.cmd (röntgen + the Agility A/B switch),
+  whitelist + LARP_HITCH_MS/LARP_AGILITY. First commit missed the two
+  apps/ files (add path slip); second commit carries them + this entry.
 - **E76 — S35 landed: tight ring reservation `C8CEE5AC` as `larp-tight.exe`;
   police-scene discrimination protocol armed (2026-12-12 ~01:20 TR).**
   deepseek corrected the finding while fixing it: 256 = D3D12 spec

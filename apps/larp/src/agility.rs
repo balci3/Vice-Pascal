@@ -14,6 +14,7 @@
 //! `larp.exe`. vkd3d-proton reads neither export.
 
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
 
 /// The version of the runtime in `D3D12\` (`D3D12_SDK_VERSION` of package
 /// 1.620.2), or what [`choose`] puts in its place before Direct3D 12 is
@@ -23,32 +24,80 @@ use std::sync::atomic::{AtomicU32, Ordering};
 #[used]
 pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
 
-/// Windows reads [`D3D12SDKVersion`] when `d3d12.dll` is loaded; `build.rs`
-/// has that load wait for its first use, so this, first thing in `main`,
-/// sets the version Windows reads:
+/// What [`choose`] selected, for the log line once logging is set up
+/// ([`log_choice`]): the owner sees which runtime the run used.
+static CHOSEN: OnceLock<String> = OnceLock::new();
+
+/// The runtime [`pick`] chooses: the Agility SDK file beside the program,
+/// or Windows' own `D3D12Core.dll`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Runtime {
+    /// The Agility SDK in `D3D12\`, by its SDK version.
+    Agility(u32),
+    /// Windows' own runtime, asking for the SDK version it exports.
+    Windows(u32),
+}
+
+impl Runtime {
+    /// The version `D3D12SDKVersion` is set to.
+    fn version(self) -> u32 {
+        match self {
+            Runtime::Agility(v) | Runtime::Windows(v) => v,
+        }
+    }
+}
+
+/// Which runtime a start uses, from `LARP_AGILITY`, whether an Agility SDK
+/// `D3D12\D3D12Core.dll` is beside the program (and its version), and
+/// Windows' own SDK version (`os`, asked for only where it is used):
 ///
-/// - `LARP_AGILITY=0`: Windows' own runtime (System32's `D3D12Core.dll`,
-///   by the version it exports), so a device removal that goes with the
-///   Agility SDK's runtime can be told from one that does not. Buffer views
-///   are then made by element (that runtime has no `ID3D12Device15`).
+/// - `LARP_AGILITY=0`: Windows' own runtime, so a device removal that goes
+///   with the Agility SDK's runtime can be told from one that does not.
+///   Buffer views are then made by element (that runtime has no
+///   `ID3D12Device15`).
 /// - no `D3D12\D3D12Core.dll` beside the program: Windows' own, in place
 ///   of a loader that makes no device.
-/// - a `D3D12Core.dll` there of another version than 620: that version
-///   (asking for 620 of a 1.618 or 1.614 file makes Windows refuse
-///   Direct3D 12 altogether, 0x887E0003).
+/// - a `D3D12Core.dll` that is no Agility SDK runtime: Windows' own.
+/// - a `D3D12Core.dll` there of any version: that version (asking for 620
+///   of a 1.618 or 1.614 file makes Windows refuse Direct3D 12 altogether,
+///   0x887E0003).
+///
+/// Where the requested version is at or below Windows' own, the loader
+/// keeps the system runtime: that is how `LARP_AGILITY=0` leaves the
+/// `D3D12\` folder unused.
+fn pick(off: bool, beside: Option<Option<u32>>, os: impl FnOnce() -> u32) -> (Runtime, &'static str) {
+    match (off, beside) {
+        (true, _) => (Runtime::Windows(os()), "LARP_AGILITY=0"),
+        (false, None) => (Runtime::Windows(os()), "no D3D12\\D3D12Core.dll beside larp.exe"),
+        (false, Some(None)) => (Runtime::Windows(os()), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
+        (false, Some(Some(v))) => (Runtime::Agility(v), "the version of D3D12\\D3D12Core.dll"),
+    }
+}
+
+/// Windows reads [`D3D12SDKVersion`] when `d3d12.dll` is loaded; `build.rs`
+/// has that load wait for its first use, so this, first thing in `main`,
+/// sets the version Windows reads. The choice is printed here (before the
+/// log exists) and logged by [`log_choice`] once it does.
 pub fn choose() {
     let off = std::env::var("LARP_AGILITY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
     let core = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")));
     let bytes = core.as_ref().and_then(|c| std::fs::read(c).ok());
-    let (version, why) = match (off, bytes.as_deref().map(agility_version)) {
-        (true, _) => (os_runtime(), "LARP_AGILITY=0"),
-        (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside larp.exe"),
-        (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
-        (false, Some(Some(620))) => return,
-        (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll"),
+    let (runtime, why) = pick(off, bytes.as_deref().map(agility_version), os_runtime);
+    D3D12SDKVersion.store(runtime.version(), Ordering::Relaxed);
+    let line = match runtime {
+        Runtime::Agility(v) => format!("D3D12 runtime: Agility SDK {v} from D3D12\\D3D12Core.dll beside larp.exe ({why})"),
+        Runtime::Windows(v) => format!("D3D12 runtime: Windows' own, asking for SDK version {v} ({why})"),
     };
-    D3D12SDKVersion.store(version, Ordering::Relaxed);
-    eprintln!("D3D12 runtime: asking Windows for SDK version {version} ({why})");
+    eprintln!("{line}");
+    let _ = CHOSEN.set(line);
+}
+
+/// The runtime [`choose`] picked, in the log (the owner sees which one ran;
+/// with `LARP_AGILITY=0` it says whether the Agility SDK was left alone).
+pub fn log_choice() {
+    if let Some(line) = CHOSEN.get() {
+        tracing::info!("{line}");
+    }
 }
 
 /// The Agility SDK version of a `D3D12Core.dll` (its file version is
@@ -149,5 +198,36 @@ mod tests {
     fn a_file_that_is_no_pe_exports_no_version() {
         assert_eq!(exported_sdk_version(&[0u8; 256]), None);
         assert_eq!(exported_sdk_version(b"MZ"), None);
+    }
+
+    /// `LARP_AGILITY=0` runs on Windows' own runtime and never reads the
+    /// file beside the program for its version, even when one is there.
+    #[test]
+    fn the_off_switch_picks_the_system_runtime() {
+        assert_eq!(pick(true, Some(Some(620)), || 610), (Runtime::Windows(610), "LARP_AGILITY=0"));
+        assert_eq!(pick(true, None, || 610), (Runtime::Windows(610), "LARP_AGILITY=0"));
+    }
+
+    #[test]
+    fn an_agility_runtime_beside_the_program_is_the_default() {
+        // The OS version is not asked for at all where the file decides.
+        let never = || panic!("Windows' SDK version must not be read when the Agility SDK is used");
+        assert_eq!(pick(false, Some(Some(620)), never), (Runtime::Agility(620), "the version of D3D12\\D3D12Core.dll"));
+        assert_eq!(pick(false, Some(Some(614)), never), (Runtime::Agility(614), "the version of D3D12\\D3D12Core.dll"));
+    }
+
+    #[test]
+    fn no_usable_file_beside_the_program_keeps_windows_own_runtime() {
+        assert_eq!(pick(false, None, || 610), (Runtime::Windows(610), "no D3D12\\D3D12Core.dll beside larp.exe"));
+        assert_eq!(
+            pick(false, Some(None), || 610),
+            (Runtime::Windows(610), "D3D12\\D3D12Core.dll is no Agility SDK runtime")
+        );
+    }
+
+    #[test]
+    fn the_chosen_version_is_what_the_export_holds() {
+        assert_eq!(Runtime::Agility(620).version(), 620);
+        assert_eq!(Runtime::Windows(610).version(), 610);
     }
 }
