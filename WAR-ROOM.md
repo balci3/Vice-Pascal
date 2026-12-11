@@ -1361,6 +1361,23 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   + INSTALL.md say: binary zip only, extract outside the game folder.
   gh CLI absent ⇒ the zip asset must be uploaded by the owner on the
   GitHub release page (branch+tag push is mine).
+- **E70 — v2.12 published by owner; devlog shipped; v2.12.1 = Lite mode for
+  weaker cards (community-driven, DB9's overlay read) (2026-12-11 ~21:00 TR).**
+  Release live: github.com/balci3/Vice-Pascal/releases/tag/v2.12 (owner
+  uploaded the zip asset). DEVLOG-v2.12.md written (full + Discord-cut).
+  DB9 field overlay (v2.12, weaker card): 12 fps / 81.8 ms GPU-bound,
+  longest 4814 ms = the lasting COMPUTE compile band (≤14 s) on a slower
+  CPU, first visit only (blob cache self-heals the second pass); VRAM
+  5.2/6.7/7.1 = small-card pressure. Response, no Rust changes: play.ps1
+  gains `-Lite` (SKIP_SHADOW_MESH=1 + HALF_SHADOW=1 on top of the preset,
+  both whitelisted, parse-checked 0 errors), INSTALL.md §4b (lite, FSR
+  Performance, FG 2x after stability, nv-profile, first-visit self-heal
+  explanation + log+GPU reporting ask). v2.12.1 zip 79 295 224 B SHA8
+  4A8114BB on the Desktop for the owner's asset swap; docs synced;
+  release branch + tag v2.12.1 pushed. Deferred with reasons: S32 warm
+  hotlist (PSO blobs are driver/GPU-specific ⇒ not portable; per-machine
+  blob cache already self-heals), S34 lasting-bake cap (frame-corruption
+  record), retire cap (queue drains; spike sat at its minimum).
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
