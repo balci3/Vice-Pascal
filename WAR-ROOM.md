@@ -854,6 +854,37 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   ON, since the fix is toggle-independent) at the officers beat — expect
   bodies + textures TOGETHER (the original goal). If bodies-only/missing,
   next oracle = program-per-export counters or DRED.
+- **E53 — v2.10: the real body-killer = #433's read-side half, a constant
+  collision in host_word (2026-12-11 ~14:30 TR).** A deepseek-v4.1-flash
+  subagent found it, owner-verified by reading: `USER_ZERO = 0x10a` (#433,
+  v1.8, `shader.rs:201`) and `USER_MESH_MAX_VERTS = 0x10A` (the mesh-emul
+  ring slice capacity, `shader.rs:213`, present since v1.7) are the SAME
+  code. `draw.rs host_word` tested `kind == USER_ZERO` BEFORE the
+  `USER_MESH_MAX_VERTS` branch, so the mesh-emul COMPUTE shader asking for
+  its slice capacity got 0: every group computed cap=0, claimed nothing,
+  every vertex/index export was culled, and the ExecuteIndirect args stayed
+  IndexCount/VertexCount=0 — the draw submitted and was counted (census
+  `drawn` grows, B=C=0, no refusal warn) but rasterized nothing. This
+  explains EVERY measurement: entered exactly at v1.8 (the day-1 bisect
+  boundary v1.7 good / v1.8 bad), toggle-independent (fulllegacy bad),
+  translation-clean (host_word is runtime: no 'Barycentrics' in any of the
+  18931 cache blobs; v2.9's legacy translation byte-identical to v2.8's,
+  legacy precompile compiled 0), and the cache forensics (semantic mesh
+  translations read root word `Other(0x10A)`). S20 (v2.7) had gated only
+  #433's TRANSLATION half (`user_zero_wanted`); the READ half stayed open in
+  every build since v1.8. FIX (`draw.rs:2974`): `if kind == USER_ZERO &&
+  !compute { return 0; }` — compute falls through to the max_verts branch;
+  pixel keeps #433's zero (#433 was pixel-only by design, `lower.rs`
+  `user_zero_wanted`). S4 crash-fix, the v2.9 retain and all translations
+  untouched; `draw.rs` is not in the translation cache key
+  (`shader_cache::build` hashes larp-shader sources only) ⇒ NO precompile
+  needed. Commit `v2.10`, SHA `624FDCEC` (EXE_MATCH), previous exe kept as
+  `larp-v29.exe`. E52's kind-28 theory DEMOTED: the retain guard matches
+  v1.7 and is harmless, but was not the killer (v2.9 field run: translation
+  clean, bodies still absent). PENDING field verification: `series-s.cmd`
+  (default toggles) at the officers beat — bodies + textures together
+  expected; `series-s-fulllegacy.cmd` should now show bodies too (the bug
+  was toggle-independent).
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
