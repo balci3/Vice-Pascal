@@ -1495,6 +1495,31 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   ⇒ ring wraps twice as often ⇒ flush/barrier/epoch resets double ⇒ the
   512-batch gain erodes in the field; fix gated as
   LARP_MESH_EMU_TIGHT_RESERVE with a wraps/flushes oracle.
+- **E77 — S36 chain-tax audit closed the "where is the 15 fps" question;
+  LSFG chain preset shipped; K2 (per-list epoch/barrier) launched as S37
+  (2026-12-12 ~01:50 TR).** deepseek's first-principles map: the title's
+  ~15 fps is `15.6 ms fixed + ~7.6 µs/draw` (6.5k draws = 65 ms) — NOT a
+  graphics setting; the owner's "comfortable 30" was Lossless Scaling
+  3.2.2 LSFG ×2 doubling our 15 outside the chain. Internal FSR FG runs
+  in OUR graphics queue AT OUTPUT RES (fsrfg.rs:298-378, pictures at
+  `size` dlssfg.rs:1150-1162): ~2 ms @720p, ~5-7 ms @1440p per title
+  frame; internal FG + LSFG together = double interpolation (+4-13 ms +
+  HUD/edge ghosting) ⇒ VERDICT: one spatial upscaler + one frame
+  generator per chain; Pascal default = internal FG OFF, LSFG ×2 outside.
+  Present/blit absolved (copy-only ~0.04 ms; plane draw +0.4-0.9 ms at
+  1440p); 1440p danger is the TITLE rendering 1440p native (4× pixel
+  work), log tells which side pays (`the title's output size this run`).
+  Shipped now (no Rust): whitelist + LARP_UPSCALER / LARP_FRAME_GENERATOR
+  / LARP_RESOLUTION; `series-s-lsfg.cmd` = 720p pure render (upscaler off,
+  FG off, tight reserve on) for LS FSR-scale + LSFG ×2; quality branch
+  documented (1440p + internal FSR 0.5 + LS scaling off). Remaining
+  structural levers ranked: K2 per-list epoch/barrier+640 KB copy
+  (mesh_emul.rs:1001-1069, draw.rs:5727/5867; 3-7 ms) → S37 agent;
+  K3 ~180 host lists → ~20 (host.rs:9586-9603; 4-6 ms) queued; 30 TITLE
+  fps would need draw merging/instancing (not struck). Driver matrix for
+  the owner (verified 2026): R580 = Pascal's last full-support branch,
+  582.x security-only after; test 581.42 vs 472.12 with DDU + nv-profile
+  re-run, same scenes.
 - **E76 — S35 landed: tight ring reservation `C8CEE5AC` as `larp-tight.exe`;
   police-scene discrimination protocol armed (2026-12-12 ~01:20 TR).**
   deepseek corrected the finding while fixing it: 256 = D3D12 spec
