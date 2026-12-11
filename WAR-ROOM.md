@@ -1449,6 +1449,35 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   budget 2500 + ped low + upgrades 2), his crash = vkd3d-proton family
   (FG off + VKD3D_CONFIG=fault log asked); COMPACT safely falls back to
   legacy under Wine.
+- **E74 — S34 INVENTION landed: within-batch emulation-output memoization
+  (`LARP_MESH_EMU_MEMO`), build `5DBC7971` as `larp-invent.exe`
+  (2026-12-12 ~00:20 TR).** Owner mandate: "no standard tech — invent your
+  own". deepseek killed seeds A (temporal cache: the emul compute IS the
+  title's mesh shader translation, cull lives inside it, view-dependent,
+  lower.rs:14828/15021-15045), B (depth-proxy occlusion: no per-draw
+  bounds, no ring readback, coarser than the title's own meshlet cull),
+  C (draw fusion: replay already one ExecuteIndirect per draw behind one
+  batch barrier, draw.rs:5395-5405) — each with file:line tombstones —
+  then invented D: an emulated mesh compute's output depends only on its
+  own bindings (no RT/viewport/pass read), so a bit-identical compute bind
+  later in the SAME batch reuses the first draw's ring slice and skips its
+  dispatch; 128-bit key (PSO/root, sizes, quad bits, heaps, every title
+  root value, indirect args); lifetime = batch (cleared at flush
+  draw.rs:5230, State::reset :2477, epoch resets :5729/:5869); probe uses
+  non-consuming peek_direct, wrap ⇒ None (owner-verified by reading
+  draw.rs:5484-5505 + the peek==alloc unit test); legacy scheme only
+  (group_bytes==0 = the shipped preset), disjoint from COMPACT; every miss
+  runs the untouched legacy body; gate :5491 first-line return when
+  unset/non-semantic/epoch-cold. Diff 411+/14− over draw.rs + mesh_emul.rs,
+  no hunk near :2974, lower.rs untouched. Tests larp-gpu 68/68 (new peek
+  test) + larp-shader 16/16 + check 0. Oracle: startup INFO + per-8192-draw
+  WARN `mesh-emul memo summary ... hits=H (P%)`; P≥20 % ⇒ real win
+  (~4.5-5 µs per hit), P=0 ⇒ inert measurement, not failure. Risk tell:
+  same shape twice / geometry stuck to camera = wrong hit ⇒ drop the env.
+  Bonus queued: legacy slice reservation 2× the shader's write
+  (pipeline/host.rs:1405-1406 vs lower.rs:2789-2798) ⇒ ring wraps twice as
+  often — next strike if P=0. Deployed bin\larp-invent.exe (new file),
+  whitelist + LARP_MESH_EMU_MEMO (live CNF), A/B vehicle series-s-memo.cmd.
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed

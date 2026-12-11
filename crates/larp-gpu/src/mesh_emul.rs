@@ -114,6 +114,122 @@ pub(crate) fn compact_enabled() -> bool {
     compact_policy() == CompactPolicy::On
 }
 
+/// `LARP_MESH_EMU_MEMO` policy: the within-batch memo of an emulated mesh
+/// compute's *output* (the ring slice a draw's compute wrote). Off is the
+/// legacy path byte for byte: a draw always runs its own compute dispatch.
+///
+/// On reuses the slice of an earlier draw of the same batch when that draw's
+/// compute bind was bit-identical (the same lowered compute pipeline, the same
+/// group budget, the same ring slice capacities, the same descriptor heaps and
+/// the same title root state). The compute of a mesh shader is a function of
+/// its bindings alone (it writes positions and packed primitive words into its
+/// own ring slice; the render target, viewport and pass play no part), so an
+/// identical bind is an identical output, and only the replay has to run.
+/// The memo lives exactly as long as the batch it was built in: one flush
+/// ([`crate::draw::State::flush_mesh_batch`]) or ring epoch reset ends it, so a
+/// cached slice is never read after the epoch that filled it could have reused
+/// its VRAM.
+///
+/// This is deliberately *not* a cross-frame cache: the mesh shader's own
+/// culling and its vertex transform read the view's constants (the packed
+/// primitive word's bit 31 is set by the title's shader from its own
+/// visibility tests, `lower.rs` `emit_indices`), so a camera move changes
+/// every output and a cross-frame cache would have to prove otherwise per draw.
+pub(crate) fn memo_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = std::env::var("LARP_MESH_EMU_MEMO")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        if on {
+            tracing::info!(
+                "mesh-emul memo: enabled (LARP_MESH_EMU_MEMO=1; within-batch compute-output \
+                 reuse: an identical compute bind in the same batch reuses its ring slice and \
+                 skips its dispatch; every miss keeps the validated legacy dispatch)"
+            );
+        } else {
+            tracing::info!(
+                "mesh-emul memo: off (every emulated mesh draw runs its own compute dispatch; \
+                 set LARP_MESH_EMU_MEMO=1 to reuse an identical bind's output within a batch)"
+            );
+        }
+        on
+    })
+}
+
+static MEMO_HITS: AtomicU64 = AtomicU64::new(0);
+static MEMO_MISSES: AtomicU64 = AtomicU64::new(0);
+/// The totals the previous report line saw, so each line carries its window
+/// (and only one recording thread claims a window).
+static MEMO_SAID_TOTAL: AtomicU64 = AtomicU64::new(0);
+static MEMO_SAID_HITS: AtomicU64 = AtomicU64::new(0);
+static MEMO_SAID_MISSES: AtomicU64 = AtomicU64::new(0);
+/// Host nanoseconds a memo miss spent in the compute bind + dispatch, and the
+/// draws those samples came from ([`note_memo`]'s estimate of what a hit saves).
+static MEMO_HOST_NANOS: AtomicU64 = AtomicU64::new(0);
+static MEMO_HOST_SAMPLES: AtomicU64 = AtomicU64::new(0);
+/// Classified draws per report line; every window emits one WARN so a run's
+/// log shows the rate through a horizon window, not only its first moments.
+const MEMO_REPORT_EVERY: u64 = 8192;
+
+/// Counts one emulated mesh draw's memo outcome while the policy is on.
+/// `host_nanos` is the compute bind + dispatch time of a miss (0 for a hit):
+/// `hits * average` is the host time the memo kept off the title's thread.
+pub(crate) fn note_memo(hit: bool, host_nanos: u64) {
+    if hit {
+        MEMO_HITS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        MEMO_MISSES.fetch_add(1, Ordering::Relaxed);
+        if host_nanos > 0 {
+            MEMO_HOST_NANOS.fetch_add(host_nanos, Ordering::Relaxed);
+            MEMO_HOST_SAMPLES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let hits = MEMO_HITS.load(Ordering::Relaxed);
+    let misses = MEMO_MISSES.load(Ordering::Relaxed);
+    let total = hits + misses;
+    let said_total = MEMO_SAID_TOTAL.load(Ordering::Relaxed);
+    if total < said_total + MEMO_REPORT_EVERY {
+        return;
+    }
+    if MEMO_SAID_TOTAL
+        .compare_exchange(
+            said_total,
+            total,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let said_hits = MEMO_SAID_HITS.swap(hits, Ordering::Relaxed);
+    let said_misses = MEMO_SAID_MISSES.swap(misses, Ordering::Relaxed);
+    let (window_hits, window_misses) = (
+        hits.saturating_sub(said_hits),
+        misses.saturating_sub(said_misses),
+    );
+    let samples = MEMO_HOST_SAMPLES.load(Ordering::Relaxed).max(1);
+    let avg_nanos = MEMO_HOST_NANOS.load(Ordering::Relaxed) / samples;
+    let rate = (hits * 100).checked_div(total).unwrap_or(0);
+    // What the window's hits would have cost as misses at the run's measured
+    // per-miss host cost: how much host time they kept off the title thread.
+    let window_saved_us = window_hits.saturating_mul(avg_nanos) / 1000;
+    tracing::warn!(
+        "mesh-emul memo summary: draws={} (window {} hits / {} misses) cumulative hits={} ({}%) \
+         | compute-program ms in the LARP_CARD_TIMES report loses the hits' share; misses \
+         average {} us of host bind+dispatch, so the window kept about {} us of that off the \
+         title thread",
+        total,
+        window_hits,
+        window_misses,
+        hits,
+        rate,
+        avg_nanos / 1000,
+        window_saved_us,
+    );
+}
+
 /// Why one emulated mesh draw could not take the compaction replay. Counted
 /// only while [`CompactPolicy::On`], so an off run records nothing.
 #[derive(Clone, Copy, Debug)]
@@ -474,7 +590,61 @@ pub(crate) struct RingCursor {
     slot: u32,
 }
 
+/// The vertex and index bytes one direct slice request takes in `budget`.
+/// Shared by [`RingCursor::alloc_direct`] and [`RingCursor::peek_direct`] so a
+/// memo probe and the allocation it precedes can never disagree.
+fn direct_sizes(
+    budget: MeshEmulBudget,
+    groups: u32,
+    max_verts_per_group: u32,
+    max_prims_per_group: u32,
+    stride: u32,
+) -> (u64, u64) {
+    let stride = stride.max(4);
+    let groups_u64 = u64::from(groups.max(1));
+    let req_vertex = groups_u64
+        .saturating_mul(u64::from(max_verts_per_group.max(1)))
+        .saturating_mul(u64::from(stride));
+    let req_index = groups_u64
+        .saturating_mul(u64::from(max_prims_per_group.max(1)))
+        .saturating_mul(12); // 3 u32 indices per triangle
+    (
+        req_vertex
+            .next_multiple_of(SLICE_ALIGN_BYTES)
+            .clamp(SLICE_ALIGN_BYTES, budget.vertex_bytes),
+        req_index
+            .next_multiple_of(SLICE_ALIGN_BYTES)
+            .clamp(SLICE_ALIGN_BYTES, budget.index_bytes),
+    )
+}
+
 impl RingCursor {
+    /// What [`RingCursor::alloc_direct`] would grant for the same request,
+    /// without advancing (and so without consuming ring space): the slice's
+    /// vertex and index capacities, and whether that allocation would wrap the
+    /// epoch. A memo probe uses it to key on the capacities the compute's
+    /// `USER_MESH_MAX_VERTS`/`INDICES` would see.
+    pub(crate) fn peek_direct(
+        &self,
+        budget: MeshEmulBudget,
+        groups: u32,
+        max_verts_per_group: u32,
+        max_prims_per_group: u32,
+        stride: u32,
+    ) -> (u32, u32, bool) {
+        let stride = stride.max(4);
+        let (vertex_bytes, index_bytes) =
+            direct_sizes(budget, groups, max_verts_per_group, max_prims_per_group, stride);
+        let wrapped = self.vertex + vertex_bytes > budget.vertex_bytes
+            || self.index + index_bytes > budget.index_bytes
+            || self.slot >= SLOTS;
+        (
+            (vertex_bytes / u64::from(stride)).min(u64::from(u32::MAX)) as u32,
+            (index_bytes / 4).min(u64::from(u32::MAX)) as u32,
+            wrapped,
+        )
+    }
+
     fn alloc_direct(
         &mut self,
         budget: MeshEmulBudget,
@@ -488,20 +658,13 @@ impl RingCursor {
         stride: u32,
     ) -> MeshSlice {
         let stride = stride.max(4);
-        let groups_u64 = u64::from(groups.max(1));
-        let req_vertex = groups_u64
-            .saturating_mul(u64::from(max_verts_per_group.max(1)))
-            .saturating_mul(u64::from(stride));
-        let req_index = groups_u64
-            .saturating_mul(u64::from(max_prims_per_group.max(1)))
-            .saturating_mul(12); // 3 u32 indices per triangle
-
-        let vertex_bytes = req_vertex
-            .next_multiple_of(SLICE_ALIGN_BYTES)
-            .clamp(SLICE_ALIGN_BYTES, budget.vertex_bytes);
-        let index_bytes = req_index
-            .next_multiple_of(SLICE_ALIGN_BYTES)
-            .clamp(SLICE_ALIGN_BYTES, budget.index_bytes);
+        let (vertex_bytes, index_bytes) = direct_sizes(
+            budget,
+            groups,
+            max_verts_per_group,
+            max_prims_per_group,
+            stride,
+        );
 
         let wrapped = self.vertex + vertex_bytes > budget.vertex_bytes
             || self.index + index_bytes > budget.index_bytes
@@ -634,6 +797,19 @@ impl MeshEmulRing {
             max_prims,
             stride,
         )
+    }
+
+    /// [`Self::alloc_direct`]'s answer without advancing the cursor (its
+    /// capacities and whether it would wrap): the memo probe.
+    pub(crate) fn peek_direct(
+        &self,
+        cursor: &RingCursor,
+        groups: u32,
+        max_verts: u32,
+        max_prims: u32,
+        stride: u32,
+    ) -> (u32, u32, bool) {
+        cursor.peek_direct(self.budget, groups, max_verts, max_prims, stride)
     }
 
     pub(crate) fn args_uav(&self) -> &ID3D12Resource {
@@ -1062,6 +1238,41 @@ mod tests {
         assert!(after_huge.wrapped);
         assert_eq!(after_huge.vertex_gpu, bv);
         assert_eq!(after_huge.args_offset, 0);
+    }
+
+    #[test]
+    fn peek_matches_alloc_and_never_consumes_the_ring() {
+        let budget = MeshEmulBudget::from_mb(LOW_VRAM_RING_MB);
+        let mut cursor = RingCursor::default();
+        let (bv, bi, ba, bc) = (0x1000_0000, 0x2000_0000, 0x3000_0000, 0x4000_0000);
+
+        // A probe leaves the cursor where it was: the allocation it precedes
+        // still gets the same offsets, capacities and slot.
+        let before = cursor;
+        let peeked = cursor.peek_direct(budget, 3, 64, 32, 20);
+        assert_eq!(cursor.vertex, before.vertex);
+        assert_eq!(cursor.index, before.index);
+        assert_eq!(cursor.slot, before.slot);
+
+        let s = cursor.alloc_direct(budget, bv, bi, ba, bc, 3, 64, 32, 20);
+        assert_eq!(peeked, (s.max_verts, s.max_indices, s.wrapped));
+        assert!(!s.wrapped);
+        assert_eq!(s.args_offset, 0);
+
+        // The epoch's last draw reports the wrap before it is taken: a memo
+        // probe must see it (and stand aside) rather than reuse a slice whose
+        // epoch is about to be reset.
+        let mut full = RingCursor::default();
+        let mut last = (0, 0, false);
+        for _ in 0..=SLOTS {
+            let (mv, mi, wrapped) = full.peek_direct(budget, 1, 1, 1, 4);
+            last = (mv, mi, wrapped);
+            if wrapped {
+                break;
+            }
+            let _ = full.alloc_direct(budget, bv, bi, ba, bc, 1, 1, 1, 4);
+        }
+        assert!(last.2, "slot exhaustion must be visible to a probe");
     }
 
     #[test]

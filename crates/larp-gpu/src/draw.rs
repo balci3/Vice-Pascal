@@ -491,6 +491,9 @@ pub(crate) struct State {
     mesh_emul_bind: Option<MeshEmulBind>,
     /// Deferred graphics draws for batched emulated mesh shaders (`flush_mesh_batch`).
     mesh_batch: Vec<DeferredMeshDraw>,
+    /// The batch's emulation-output memo, by the 128-bit key of the compute
+    /// bind ([`State::mesh_memo_key`]); cleared with the batch.
+    mesh_memo: std::collections::HashMap<(u64, u64), MeshEmulMemo>,
     /// Per-list bump allocator cursor inside [`crate::mesh_emul::MeshEmulRing`].
     mesh_cursor: crate::mesh_emul::RingCursor,
     /// True once `MeshEmulRing::record_epoch_reset` has initialized the ring on the current host list.
@@ -674,6 +677,17 @@ struct DeferredMeshDraw {
 
 // SAFETY: D3D12 COM interfaces are free-threaded; `State` is synchronized by `List`'s mutex.
 unsafe impl Send for DeferredMeshDraw {}
+
+/// One entry of the within-batch emulation-output memo
+/// (`LARP_MESH_EMU_MEMO`, [`crate::mesh_emul::memo_enabled`]): the exact bind
+/// the compute ran under, and the ring slice its output lives in. Entries
+/// never outlive their batch (`flush_mesh_batch` and every epoch reset clear
+/// the map), so a cached slice is only reused while its epoch still owns the
+/// VRAM.
+#[derive(Clone, Copy)]
+struct MeshEmulMemo {
+    slice: crate::mesh_emul::MeshSlice,
+}
 
 fn viewports_eq(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
     a.len() == b.len()
@@ -2391,6 +2405,7 @@ impl State {
             mesh_compute_uses_graphics_roots,
             mesh_emul_bind,
             mesh_batch,
+            mesh_memo,
             mesh_cursor,
             mesh_epoch_ready,
             mesh_ring_needs_uav_barrier,
@@ -2459,6 +2474,7 @@ impl State {
         *mesh_compute_uses_graphics_roots = false;
         *mesh_emul_bind = None;
         mesh_batch.clear();
+        mesh_memo.clear();
         *mesh_cursor = crate::mesh_emul::RingCursor::default();
         *mesh_epoch_ready = false;
         *mesh_ring_needs_uav_barrier = false;
@@ -5210,6 +5226,8 @@ impl State {
             return;
         }
         let mut batch = std::mem::take(&mut self.mesh_batch);
+        // The memo lives exactly as long as the batch it was built in.
+        self.mesh_memo.clear();
         let Some(ring) = crate::mesh_emul::MeshEmulRing::ring() else {
             batch.clear();
             self.mesh_batch = batch;
@@ -5399,6 +5417,137 @@ impl State {
         self.mesh_batch = batch;
     }
 
+    /// The 128-bit key of an emulated mesh compute bind (`LARP_MESH_EMU_MEMO`):
+    /// the lowered compute pipeline, the group budget, the ring slice
+    /// capacities the shader's own capacity check reads (`USER_MESH_MAX_VERTS`/
+    /// `INDICES`), the bound descriptor heaps, an indirect execution's own
+    /// records, and every title root value (constants word for word, table
+    /// addresses, root view addresses and sizes). Two draws with the same key
+    /// in the same epoch make the same compute write the same output; the
+    /// render target, viewport and pass are deliberately not part of it — the
+    /// emulated mesh compute reads none of them, only its bindings.
+    fn mesh_memo_key(
+        &self,
+        emul: &crate::pipeline::host::MeshEmulPipeline,
+        count: u32,
+        indirect: Option<(u64, u64, u64, u64)>,
+        caps: (u32, u32),
+    ) -> (u64, u64) {
+        use std::hash::{Hash, Hasher};
+        // Two independently salted passes: 128 bits of key, far beyond the
+        // ~512 entries one batch can hold (a collision would reuse geometry).
+        let pass = |tag: u8| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            tag.hash(&mut h);
+            (emul.compute.pso.as_raw() as usize).hash(&mut h);
+            (emul.compute.root.as_raw() as usize).hash(&mut h);
+            emul.group_bytes.hash(&mut h);
+            emul.vertex_stride.hash(&mut h);
+            emul.max_vertices.hash(&mut h);
+            emul.max_primitives.hash(&mut h);
+            count.hash(&mut h);
+            indirect.hash(&mut h);
+            caps.hash(&mut h);
+            self.quad_bits.hash(&mut h);
+            self.heaps.hash(&mut h);
+            for root in &self.graphics {
+                match root {
+                    Root::None => 0u8.hash(&mut h),
+                    Root::Table(first) => {
+                        1u8.hash(&mut h);
+                        first.hash(&mut h);
+                    }
+                    Root::Constants(words) => {
+                        2u8.hash(&mut h);
+                        words.hash(&mut h);
+                    }
+                    Root::View(address, size) => {
+                        3u8.hash(&mut h);
+                        address.hash(&mut h);
+                        size.hash(&mut h);
+                    }
+                }
+            }
+            h.finish()
+        };
+        (pass(0), pass(1))
+    }
+
+    /// The memo key of an emulated mesh draw, if a slice could exist for it:
+    /// `None` while the memo is off, on the semantic scheme, before the epoch's
+    /// first draw,
+    /// or when the allocation would wrap (a wrap flushes the batch and resets
+    /// the epoch, which clears the memo anyway). `indirect` carries an indirect
+    /// execution's own records — the arguments buffer, its offset, the
+    /// signature and the count — since the compute they dispatch depends on
+    /// them and not on the group budget alone.
+    fn mesh_memo_probe(
+        &self,
+        ring: &crate::mesh_emul::MeshEmulRing,
+        emul: &crate::pipeline::host::MeshEmulPipeline,
+        groups: u32,
+        indirect: Option<(u64, u64, u64, u64)>,
+    ) -> Option<(u64, u64)> {
+        if !crate::mesh_emul::memo_enabled() || emul.group_bytes != 0 || !self.mesh_epoch_ready {
+            return None;
+        }
+        let (max_verts, max_indices, wrapped) = ring.peek_direct(
+            &self.mesh_cursor,
+            groups,
+            emul.max_vertices,
+            emul.max_primitives,
+            emul.vertex_stride,
+        );
+        if wrapped {
+            return None;
+        }
+        Some(self.mesh_memo_key(emul, groups, indirect, (max_verts, max_indices)))
+    }
+
+    /// Queues only the replay of a memo hit over `slice`: the compute that
+    /// filled it has run, so its vertex records, compacted indices and
+    /// `ExecuteIndirect` arguments are this draw's output. The tail is the
+    /// legacy path's (`run_mesh_emul`); reachable only while the memo is on.
+    fn push_memo_replay(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        emul: &crate::pipeline::host::MeshEmulPipeline,
+        slice: crate::mesh_emul::MeshSlice,
+    ) -> bool {
+        let Some(mut args) = self.capture_mesh_graphics_bind(list, p) else {
+            return false;
+        };
+        args.push(DeferredArg::View {
+            param: emul.draw_verts_param,
+            kind: Arg::Srv,
+            value: slice.vertex_gpu,
+        });
+        list.used_pipeline(&p.name);
+        list.keep(&p.pso);
+        list.keep(&p.root);
+        self.mesh_batch.push(DeferredMeshDraw {
+            pso: p.pso.clone(),
+            root: p.root.clone(),
+            args,
+            slice,
+            card_name: crate::cardzones::pipeline(p),
+            group_bytes: 0,
+            compact: false,
+            compact_max_primitives: 0,
+            compact_total_prims: 0,
+        });
+        crate::mesh_emul::note_memo(true, 0);
+        let ps_stores = p.stages.iter().any(|s| {
+            let t = s.translated();
+            t.stores || t.stores_images
+        });
+        if ps_stores || self.mesh_batch.len() >= MESH_BATCH_MAX {
+            self.flush_mesh_batch(list);
+        }
+        true
+    }
+
     /// `LARP_SKIP_SHADOW_MESH` (S28): an emulated mesh draw into a depth-only
     /// (no colour target), square viewport of a shadow target whose cascade the
     /// policy drops. Cascade 0 is the near one: the 1280x5120 four-cascade
@@ -5520,6 +5669,15 @@ impl State {
                 if !self.mesh_batch.is_empty() && self.host_heaps != self.heaps {
                     self.flush_mesh_batch(list);
                 }
+                // `LARP_MESH_EMU_MEMO`: a draw of this batch already ran a
+                // bit-identical compute bind into its own slice; that slice is
+                // this draw's output, so only its replay is recorded.
+                let memo_key = self.mesh_memo_probe(ring, emul, x, None);
+                if let Some(key) = memo_key
+                    && let Some(memo) = self.mesh_memo.get(&key).copied()
+                {
+                    return self.push_memo_replay(list, p, emul, memo.slice);
+                }
                 // The semantic scheme sizes the slice by whole group records
                 // (its index region stays idle; the allocator reserves the
                 // minimum slack there). Under opt-in compaction the draw also
@@ -5565,6 +5723,10 @@ impl State {
                 if !self.mesh_epoch_ready || slice.wrapped {
                     self.flush_mesh_batch(list);
                     ring.record_epoch_reset(list);
+                    // The slices called back are the memo's: nothing cached in
+                    // this epoch outlives it (the flush above clears an empty
+                    // batch's memo not at all).
+                    self.mesh_memo.clear();
                     self.mesh_epoch_ready = true;
                     self.mesh_ring_needs_uav_barrier = false;
                 } else if self.mesh_ring_needs_uav_barrier {
@@ -5581,6 +5743,7 @@ impl State {
                     max_verts: slice.max_verts,
                     max_indices: slice.max_indices,
                 });
+                let memo_started = memo_key.map(|_| std::time::Instant::now());
                 let bound_cs = self.bind(list, &emul.compute, true);
                 self.mesh_compute_uses_graphics_roots = false;
                 self.mesh_emul_bind = None;
@@ -5590,6 +5753,14 @@ impl State {
 
                 // SAFETY: an open list with the emulated compute pipeline and root arguments bound.
                 unsafe { list.list.Dispatch(x, 1, 1) };
+                if let Some(started) = memo_started {
+                    crate::mesh_emul::note_memo(false, started.elapsed().as_nanos() as u64);
+                }
+                // The dispatch above filled this slice: an identical bind later
+                // in this batch reuses it instead of dispatching again.
+                if let Some(key) = memo_key {
+                    self.mesh_memo.insert(key, MeshEmulMemo { slice });
+                }
 
                 let Some(mut args) = self.capture_mesh_graphics_bind(list, p) else {
                     return false;
@@ -5638,6 +5809,22 @@ impl State {
                 // fit); an oversized request clamps to the ring and wraps,
                 // isolating as the full-ring slice it then is.
                 let groups = crate::mesh_emul::indirect_groups().saturating_mul(max.max(1));
+                // `LARP_MESH_EMU_MEMO`: the same indirect execution (same
+                // records, same offset, same signature/count) whose bind is
+                // otherwise identical already ran in this batch; replay that
+                // slice and skip the records' dispatch.
+                let indirect_records = Some((
+                    bounded.as_raw() as usize as u64,
+                    at,
+                    sig.as_raw() as usize as u64,
+                    counter.map_or(0, |(r, off)| (r.as_raw() as usize as u64) ^ off.rotate_left(32)),
+                ));
+                let memo_key = self.mesh_memo_probe(ring, emul, groups, indirect_records);
+                if let Some(key) = memo_key
+                    && let Some(memo) = self.mesh_memo.get(&key).copied()
+                {
+                    return self.push_memo_replay(list, p, emul, memo.slice);
+                }
                 let compact_plan = if emul.compact_compatible {
                     crate::mesh_emul::compact_plan(
                         groups,
@@ -5676,6 +5863,10 @@ impl State {
                 if !self.mesh_epoch_ready || slice.wrapped {
                     self.flush_mesh_batch(list);
                     ring.record_epoch_reset(list);
+                    // The slices called back are the memo's: nothing cached in
+                    // this epoch outlives it (the flush above clears an empty
+                    // batch's memo not at all).
+                    self.mesh_memo.clear();
                     self.mesh_epoch_ready = true;
                     self.mesh_ring_needs_uav_barrier = false;
                 } else if self.mesh_ring_needs_uav_barrier {
@@ -5692,6 +5883,7 @@ impl State {
                     max_verts: slice.max_verts,
                     max_indices: slice.max_indices,
                 });
+                let memo_started = memo_key.map(|_| std::time::Instant::now());
                 let bound_cs = self.bind(list, &emul.compute, true);
                 self.mesh_compute_uses_graphics_roots = false;
                 self.mesh_emul_bind = None;
@@ -5711,6 +5903,14 @@ impl State {
                         counter.map(|(r, _)| r),
                         counter.map_or(0, |(_, off)| off),
                     );
+                }
+                if let Some(started) = memo_started {
+                    crate::mesh_emul::note_memo(false, started.elapsed().as_nanos() as u64);
+                }
+                // The records above filled this slice: the same execution later
+                // in this batch reuses it instead of dispatching again.
+                if let Some(key) = memo_key {
+                    self.mesh_memo.insert(key, MeshEmulMemo { slice });
                 }
 
                 // The pass-through draw joins the batch: its slice is disjoint
