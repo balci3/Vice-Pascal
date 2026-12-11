@@ -1118,6 +1118,37 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   first half (stream/VRAM knob), then S24/S25/S27. Playable recommendation
   until then: stable + 720p + FG off (+ exposure up for night). No code
   tonight.
+- **E62 — isolateB as the owner's current best-feeling config; daytime
+  verified playable (2026-12-11 ~15:46 TR).** Owner re-ran
+  `series-s-isolateB` (SEM=0, INTERP=1, MULT=0, larp-census.exe) at 720p and
+  reports it "biraz daha iyi"; their session was in-game DAYTIME. Log
+  reading (play.log 12:45-12:46 UTC): steady 22-25 fps, preparing 2.9-3.2
+  ms, GPU 0-2.0 ms, census A≈1142 B=0 C=0, drawn=153M growing, no refusals,
+  no plan-feed lines; one 10.7 fps / 93.9 ms hitch on the last logged frame
+  (scene-enter compile); the `indirect execution: dropped (stride 12/16/20)`
+  warnings are the known-family said-once-per-signature entries, already
+  ruled unrelated. Reading: isolateB = legacy scheme + native interp only,
+  and it is the owner's current best-feeling configuration — candidate for
+  the package's PLAYABLE default entry; `series-s-fulllegacy` remains the
+  safe fallback (no native interp, no close-zoom speckle-family
+  susceptibility). Daytime is clean and playable; the night-only visibility
+  issue stays S23 (the title's exposure-up is the settings-only
+  workaround). DECISION PENDING from the owner: package default entry =
+  isolateB-flavored launcher vs fulllegacy.
+- **E63 — FULL-OWNER MANDATE (owner stepped out, walking): "make textures
+  load fast and make the infrastructure ~80% Pascal-suitable, you have full
+  authority" (2026-12-11 ~16:00 TR).** Owner delegated this session's work
+  explicitly: faster texture streaming + a Pascal-appropriate baseline
+  (their phrasing: "yüzde yüz değil ama yüzde 80"). Acceptance contract set
+  by the owner themselves: playability beats fidelity (E61), the release
+  gate stays (their relief run green light), the legacy/safety certificate
+  must survive any change (compiled-0 on both keys + cargo tests + local
+  precompile as the oracles), no push, WAR-ROOM untouched-by-agents.
+  Executed while the owner walks; no field runs, no new user test needed
+  until they return (then: one relief run = their green light). Work is
+  limited to what the LOCAL oracles can vouch for (build + tests + both-key
+  precompile); any change that cannot be proven locally is deferred to a
+  strike, not shipped blind.
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
