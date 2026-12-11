@@ -1249,6 +1249,44 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   local oracles vouch); nothing copied blind. Order: SKIP_SHADOW_MESH (biggest
   ms win, isolated in draw path) → AMBIENT_FLOOR/SPECULAR (C2/night S23) →
   memory-lifecycle (1080p VRAM ceiling) → RT_MISS (verify-only, lowest).
+- **E67 — S28 landed: `LARP_SKIP_SHADOW_MESH` cascade-selective shadow-mesh
+  skip ported from larp-nomesh-patch (owner-approved "mucize"), build
+  `1018F89C` deployed as `bin\larp-pascal.exe` (2026-12-11 ~18:40 TR).**
+  Ported by deepseek-v4.1-flash (adapted, not blind-copied: their base
+  f2d29fe differs), owner-verified by reading every load-bearing hunk:
+  `draw.rs:5304-5388 skip_shadow_mesh` (policy OnceLock; KeepAll returns
+  false at :5321 = legacy byte-identical, single getenv side effect),
+  `:565-610 ShadowMeshPolicy::parse` (dictionary identical to reference:
+  unset/0/off→KeepAll, 1/all→SkipAll, far/smart→KeepNear(2), keep=N,
+  keep=0→SkipAll, garbage→KeepAll), `:2785-2804` OM capture (depth-only:
+  tex W/H + Texture2DArray FirstArraySlice; no host commands added),
+  `:5401-5403` single hot-path gate inside `run_mesh_emul` — SAME funnel as
+  the existing half/no-shadow gates, so direct (:5635) and indirect (:7592)
+  mesh draws both pass it. Cascade index = first_slice, else atlas math
+  (cols=round(tex_w/vp_w), idx=row*cols+col) → the 1280x5120 4-cascade sun
+  atlas skips far 2-3 under keep=2; the single-slice 1536² local square is
+  idx 0 and STAYS. Diagnostics: startup INFO (policy label) + one-time WARN
+  `shadow_mesh_policy summary (first 40k draws)` per tex/vp key with
+  skipped/total — the owner's run PROVES which cascades dropped.
+  git diff: draw.rs only, 188 insertions / 0 deletions, NO hunk near :2974
+  (#433 untouched), lower.rs/S4/cache/WAR-ROOM untouched (verified via
+  git status + hunk list). Tests: larp-gpu 62/62 (incl. new
+  shadow_mesh_policy_parse), larp-shader 16/16, check EXIT=0, build 46.8 s.
+  larp-gpu-only ⇒ outside the translation key ⇒ no precompile. Deployment:
+  `LARP_SKIP_SHADOW_MESH` added to launch.ps1 $keep (live + pkg-v211);
+  58DA2FC3 preserved as `bin\larp-stallfix.exe`; larp-pascal.exe = 1018F89C
+  (arena + stallfix + shadow-skip); larp.exe 624FDCEC + census 8365B77E
+  untouched (SHA-verified). Test vehicle `series-s-shadow.cmd` = pascal
+  launcher + `LARP_SKIP_SHADOW_MESH=far` ONLY extra (single-variable A/B vs
+  series-s-pascal.cmd, copied to pkg-v211). Expectation from the reference
+  V100 data (-40.7 % shadow draws, +19-25 % fps): our 78 ms/12.8 fps
+  outdoors → ~62-68 ms / ~15-16 fps; verify with the WARN summary (far
+  cascades n/n skipped, near 0/n, 1536² 0/n) + same-scene ms compare.
+  Risks logged: a non-shadow depth-only square-viewport pass could be
+  misclassified (unexpected tex size in the WARN is the tell); a multi-slice
+  local target would skip its row-1 slice (keep=3/4 rolls it back); visual:
+  distant caster shadows vanish past cascade 1 by design, C5 blockiness NOT
+  increased (resolution unchanged).
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed

@@ -381,6 +381,11 @@ pub(crate) struct State {
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
+    /// Cached `(tex_w, tex_h, first_array_slice)` of the current depth target
+    /// when it is set depth-only (no colour target), for O(1) cascade-selective
+    /// shadow skipping (`LARP_SKIP_SHADOW_MESH`, [`State::skip_shadow_mesh`]).
+    /// Zeroed whenever the targets are set with a colour target or no depth.
+    depth_shadow_meta: (u32, u32, u32),
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -555,6 +560,53 @@ fn square_shadow_dsv(resource: This) -> bool {
 /// knob skips odd frames only).
 pub(crate) fn skip_no_shadow_dsv(resource: This) -> bool {
     no_shadows() && square_shadow_dsv(resource)
+}
+
+/// `LARP_SKIP_SHADOW_MESH` (S28): which cascades of a depth-only shadow target
+/// keep their emulated mesh draws. `KeepAll` is the frozen legacy path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ShadowMeshPolicy {
+    /// Legacy: every emulated mesh draw runs.
+    KeepAll,
+    /// Drop every emulated mesh draw into a depth-only shadow target.
+    SkipAll,
+    /// Keep cascades `0..N` (near, character/vehicle shadows), drop `>= N`.
+    KeepNear(u32),
+}
+
+impl ShadowMeshPolicy {
+    /// The env value's policy (`LARP_SKIP_SHADOW_MESH`, `S28`):
+    /// unset/`""`/`0`/`off`/`false`/`none` → [`KeepAll`](Self::KeepAll);
+    /// `1`/`all`/`true`/`on` → [`SkipAll`](Self::SkipAll);
+    /// `far`/`near`/`smart` → [`KeepNear(2)`](Self::KeepNear);
+    /// `keep=N`/`near=N` → `KeepNear(N)` (`N=0` → [`SkipAll`](Self::SkipAll));
+    /// anything else → `KeepAll`.
+    pub(crate) fn parse(raw: &str) -> Self {
+        let v = raw.trim().to_ascii_lowercase();
+        match v.as_str() {
+            "" | "0" | "off" | "false" | "none" => Self::KeepAll,
+            "1" | "all" | "true" | "on" => Self::SkipAll,
+            "far" | "near" | "smart" => Self::KeepNear(2),
+            _ => match v
+                .strip_prefix("keep=")
+                .or_else(|| v.strip_prefix("near="))
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                Some(0) => Self::SkipAll,
+                Some(n) => Self::KeepNear(n),
+                None => Self::KeepAll,
+            },
+        }
+    }
+
+    /// The policy as the startup line spells it.
+    pub(crate) fn label(self) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::KeepAll => "keep_all".into(),
+            Self::SkipAll => "skip_all".into(),
+            Self::KeepNear(n) => format!("keep_near({n})").into(),
+        }
+    }
 }
 
 /// The raster shadow-cascade render programs (S8), dropped under [`no_shadows`].
@@ -2279,6 +2331,7 @@ impl State {
             targets_set,
             target_views,
             depth_view,
+            depth_shadow_meta,
             viewports,
             scissors,
             blend,
@@ -2344,6 +2397,7 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        *depth_shadow_meta = (0, 0, 0);
         viewports.reuse();
         scissors.reuse();
         *blend = None;
@@ -2728,10 +2782,26 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        self.depth_shadow_meta = (0, 0, 0);
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            if self.targets.is_empty() {
+                // Depth-only: cache the texture size and the array slice the
+                // depth view names, so `skip_shadow_mesh` can place the draw's
+                // viewport in a cascade without touching the resource again.
+                // SAFETY: live host texture.
+                let td = unsafe { texture.GetDesc() };
+                let first_slice = record
+                    .depth_desc()
+                    .filter(|d| {
+                        d.ViewDimension
+                            == windows::Win32::Graphics::Direct3D12::D3D12_DSV_DIMENSION_TEXTURE2DARRAY
+                    })
+                    .map_or(0, |d| unsafe { d.Anonymous.Texture2DArray.FirstArraySlice });
+                self.depth_shadow_meta = (td.Width as u32, td.Height, first_slice);
+            }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, record.depth_desc().as_ref()))
@@ -5225,6 +5295,98 @@ impl State {
         self.mesh_batch = batch;
     }
 
+    /// `LARP_SKIP_SHADOW_MESH` (S28): an emulated mesh draw into a depth-only
+    /// (no colour target), square viewport of a shadow target whose cascade the
+    /// policy drops. Cascade 0 is the near one: the 1280x5120 four-cascade
+    /// vertical atlas indexes by `TopLeftY / vp_h` (or the depth view's array
+    /// slice), while the single-slice 1536x1536 local square is cascade 0 and
+    /// stays under `keep=2`.
+    fn skip_shadow_mesh(&self) -> bool {
+        static POLICY: std::sync::OnceLock<ShadowMeshPolicy> = std::sync::OnceLock::new();
+        let policy = *POLICY.get_or_init(|| {
+            let Some(raw) = std::env::var("LARP_SKIP_SHADOW_MESH").ok() else {
+                return ShadowMeshPolicy::KeepAll;
+            };
+            let policy = ShadowMeshPolicy::parse(&raw);
+            if policy != ShadowMeshPolicy::KeepAll {
+                tracing::info!(
+                    "cascade-selective shadow mesh skip enabled (LARP_SKIP_SHADOW_MESH={}) policy={}",
+                    raw.trim(),
+                    policy.label()
+                );
+            }
+            policy
+        });
+        // Legacy: unset/`0`/unknown keeps today's path untouched.
+        if policy == ShadowMeshPolicy::KeepAll {
+            return false;
+        }
+        if !self.target_handles.iter().all(|&t| t == 0) || self.depth_handle == 0 {
+            return false;
+        }
+        let Some(vp) = self.viewports.first() else {
+            return false;
+        };
+        if !(vp.Width > 0.0 && vp.Width == vp.Height) {
+            return false;
+        }
+        let (tex_w, tex_h, first_slice) = self.depth_shadow_meta;
+        let cascade_idx = if first_slice > 0 {
+            first_slice
+        } else if tex_w > 0
+            && tex_h > 0
+            && (tex_w as f32 > vp.Width + 0.5 || tex_h as f32 > vp.Height + 0.5)
+        {
+            let cols = ((tex_w as f32 / vp.Width).round() as u32).max(1);
+            let col = (vp.TopLeftX / vp.Width).round().max(0.0) as u32;
+            let row = (vp.TopLeftY / vp.Height).round().max(0.0) as u32;
+            row.saturating_mul(cols).saturating_add(col)
+        } else {
+            0
+        };
+        let skip = match policy {
+            ShadowMeshPolicy::KeepAll => false,
+            ShadowMeshPolicy::SkipAll => true,
+            ShadowMeshPolicy::KeepNear(keep) => cascade_idx >= keep,
+        };
+        // One-time diagnostic summary so the run's log can verify the exact
+        // cascade layout (one line, after the first 40k shadow-mesh draws).
+        static DIAG_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !DIAG_DONE.load(Ordering::Relaxed) {
+            static DIAG_LOCK: std::sync::Mutex<(
+                u64,
+                std::collections::BTreeMap<(u32, u32, u32, u32, u32, u32), (u64, u64)>,
+            )> = std::sync::Mutex::new((0, std::collections::BTreeMap::new()));
+            if let Ok(mut g) = DIAG_LOCK.try_lock() {
+                g.0 += 1;
+                let key = (
+                    tex_w,
+                    tex_h,
+                    first_slice,
+                    vp.TopLeftX.round().max(0.0) as u32,
+                    vp.TopLeftY.round().max(0.0) as u32,
+                    vp.Width.round().max(0.0) as u32,
+                );
+                let entry = g.1.entry(key).or_insert((0, 0));
+                entry.0 += 1;
+                if skip {
+                    entry.1 += 1;
+                }
+                if g.0 >= 40_000 && !DIAG_DONE.swap(true, Ordering::Relaxed) {
+                    let mut parts = Vec::new();
+                    for ((tw, th, sl, vx, vy, vw), (tot, sk)) in &g.1 {
+                        parts.push(format!(
+                            "tex={tw}x{th}[s{sl}] vp=({vx},{vy},{vw}x{vw}): {sk}/{tot} skipped"
+                        ));
+                    }
+                    tracing::warn!("shadow_mesh_policy summary (first 40k draws): {}", parts.join("; "));
+                    g.1.clear();
+                }
+            }
+        }
+        skip
+    }
+
     /// Emulates a mesh dispatch (direct or indirect) using the unified sub-allocated ring:
     /// both runs the compute immediately on a disjoint slice (the indirect one sized by an
     /// assumed group budget) and queues the pass-through graphics draw in `self.mesh_batch`
@@ -5234,6 +5396,9 @@ impl State {
         if self.target_views.is_empty()
             && self.depth_view.is_some_and(|d| skip_half_shadow_dsv(d.resource) || skip_no_shadow_dsv(d.resource))
         {
+            return true;
+        }
+        if self.skip_shadow_mesh() {
             return true;
         }
         let Some(emul) = p.mesh_emul.as_deref() else { return false };
@@ -8215,6 +8380,29 @@ mod mesh_batch_tests {
         assert!(depth_bounds_eq(Some([0.0, 1.0]), Some([0.0, 1.0])));
         assert!(!depth_bounds_eq(Some([0.0, 1.0]), Some([0.1, 1.0])));
         assert!(depth_bounds_eq(None, None));
+    }
+
+    #[test]
+    fn shadow_mesh_policy_parse() {
+        use ShadowMeshPolicy::{KeepAll, KeepNear, SkipAll};
+        assert_eq!(ShadowMeshPolicy::parse(""), KeepAll);
+        assert_eq!(ShadowMeshPolicy::parse("0"), KeepAll);
+        assert_eq!(ShadowMeshPolicy::parse("off"), KeepAll);
+        assert_eq!(ShadowMeshPolicy::parse("FALSE"), KeepAll);
+        assert_eq!(ShadowMeshPolicy::parse("none"), KeepAll);
+        assert_eq!(ShadowMeshPolicy::parse("1"), SkipAll);
+        assert_eq!(ShadowMeshPolicy::parse("all"), SkipAll);
+        assert_eq!(ShadowMeshPolicy::parse(" true "), SkipAll);
+        assert_eq!(ShadowMeshPolicy::parse("on"), SkipAll);
+        assert_eq!(ShadowMeshPolicy::parse("far"), KeepNear(2));
+        assert_eq!(ShadowMeshPolicy::parse("near"), KeepNear(2));
+        assert_eq!(ShadowMeshPolicy::parse("smart"), KeepNear(2));
+        assert_eq!(ShadowMeshPolicy::parse("keep=1"), KeepNear(1));
+        assert_eq!(ShadowMeshPolicy::parse("near=3"), KeepNear(3));
+        // `keep=0` is an explicit "drop every cascade" (unlike bare `0`).
+        assert_eq!(ShadowMeshPolicy::parse("keep=0"), SkipAll);
+        assert_eq!(ShadowMeshPolicy::parse("garbage"), KeepAll);
+        assert_eq!(ShadowMeshPolicy::parse("keep=x"), KeepAll);
     }
 
     #[test]
