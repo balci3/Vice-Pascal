@@ -1034,6 +1034,67 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   0.15 — softens family (i), zero code risk); owner tests the package to
   their own standard, distribution after their green light; D run + the M4
   fix ship as fast-follow v2.11.1.
+- **E59 — the 1080p experiment is reverted; night playability and screen
+  textures opened as strike S23; input lag read as frame-generation + fps
+  (2026-12-11 ~16:10 TR).** Owner ran 1080p + borderless: 19-28 fps at
+  5.6-7.1k draws/frame, %1 lows 6-11 fps (177-494 ms spikes), VRAM at the
+  ceiling (7.1-7.2 of 8.4 GB), surfaces rendering FLAT (walls/floor/fridge
+  without their textures, a TV screen black/corrupted at the trailer beat),
+  severe input lag and physical discomfort (headache, nausea). Read: 1080p
+  exceeds the 11 GB card's streaming budget (texture starvation renders
+  albedo-flat surfaces and broken screen textures) and magnifies the
+  title's low-LOD settings (tex_lod_scale 0.25, ped textures low); frame
+  generation 2x over ~20 real fps doubles perceived latency and generates
+  the nausea artifacts. Relief, settings-only, zero code: options.ini
+  resolution back to 1280x720 (done, owner's live install); frame
+  generation OFF via the F10 menu (owner); a LOD/ped-quality raise deferred
+  as an optional experiment at 720p. Night: on the non-RT host the
+  environment is nearly invisible without light sources — the RT GI/
+  reflection fallbacks return misses; NEW STRIKE **S23** (night lighting +
+  emissive/screen textures on non-RT hosts), no settings fix known,
+  interim guidance daytime/headlight play; v2.11.x candidate. Input lag is
+  NOT a separate strike: FG off + 720p fps recovery addresses it. Owner
+  pointed at two community references to mine for S23/streaming ideas:
+  github.com/skuza-oss/vodka and portwatch-vi.xyz. Vodka review (GPL-3.0
+  larp fork, RTX-ONLY — Pascal excluded as a runtime, so no exe swap):
+  portable candidates for later strikes, NONE applied tonight — OceanDrive
+  (async depth/shadow/quad-mask PSO compilation, Series S TAAU upscaler
+  fallback, NVIDIA shader-heap profile), Gimzzy v3 (audio-crackling pack,
+  DXCache working-set trimmer, leak/settle-hitch cures), MiniXS (striped
+  dirty tracking, spin-sleep, MMCSS Games boost), Darner post-process
+  toggles (depth_of_field/vignette/aim_vignette/dark_edges/heat_haze —
+  candidate relief for the owner's discomfort complaint), VI-Ultrawide;
+  MFG-Unlocker is RTX-only, not applicable. Vodka credits this fork family
+  (gamingwithhomie/larp) among its sources. portwatch-vi.xyz = community
+  tracker/leaderboard (Lab scores builds at 1440p-to-4K without frame
+  generation): a candidate channel for the release announcement, not a
+  code resource. Release gate unchanged: the owner's green light after a
+  relief run.
+- **E60 — owner's "native / on-card / Pascal-correct" directive, reframed
+  honestly into a measured backlog (2026-12-11 ~16:30 TR).** Owner: stop the
+  CPU-​GPU chatter, keep everything resident in the card, make textures
+  Pascal-appropriate, "run native, not translated." Honest reframe: literal
+  native execution of a Series mesh-shader + RT build on Pascal is
+  physically impossible (no SM 6.6 / mesh / RT hardware) — translation +
+  emulation IS the bridge — but the real goals are adopted as a tracked
+  backlog: (a) translation OFF the hot path (warm cache, no in-run
+  compiles; the "chatter" = the %1 low 177-494 ms spikes and the preparing
+  ms of play.log); (b) full on-card residency (the flat-albedo textures of
+  the 1080p run read as the title's stream pool starving against the VRAM
+  ceiling, 7.1/8.4 GB); (c) Pascal-correct translated output. New strikes,
+  in order, each with its own oracle, after the release: **S24** Pascal
+  shader output — port meshexact/interphigh/f16native-style passes
+  (vodka/upstream; f16 + interpolation correctness; oracle = precompile
+  compiled counts + fps); **S25** cut CPU-​GPU chatter — async
+  depth/shadow/quad-mask PSO compilation + Series S TAAU upscaler fallback
+  (OceanDrive-style; oracle = in-run "derleniyor N" count, %1 low);
+  **S26** total on-card residency — DXCache working-set trimmer + leak and
+  settle-hitch cures (Gimzzy) + a stream_budget / heap placement knob
+  (oracle = VRAM row, shared column, streaming pop-in); **S27** comfort —
+  Darner post-process toggles (vignette/dark_edges/aim_vignette/heat_haze)
+  as headache/nausea relief candidates (primary fix remains fps + FG off).
+  NO code changes tonight; release gate unchanged (owner's relief-run green
+  light); zero promises until measured.
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
