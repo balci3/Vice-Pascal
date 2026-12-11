@@ -1095,6 +1095,29 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   as headache/nausea relief candidates (primary fix remains fps + FG off).
   NO code changes tonight; release gate unchanged (owner's relief-run green
   light); zero promises until measured.
+- **E61 — owner priority: playability above fidelity; per-complaint triage;
+  a settings-only night lever found (2026-12-11 ~15:53 TR).** Owner: "even
+  PS3-look is acceptable if it aims, explores and drives; this form is
+  torture." ADOPTED as the guiding priority: stable playable frames beat
+  fidelity; fidelity is secondary to aim/steer/explore. Complaints triaged:
+  (a) late streamed texture load; (b) mosaic/glitched and corrupted
+  textures; (c) "the game still runs as if made for RT cards — our
+  weakness." Reading: (b) is the EXPERIMENTAL/default-toggle artifact
+  family — the stable path (`series-s-fulllegacy`, legacy toggles) at 720p
+  is E54-clean and has none of it ⇒ the immediate playable configuration is
+  stable + 720p + frame generation off; (a) is the title stream pool
+  starving against the VRAM ceiling (the 1080p run: 7.1/8.4 GB) — 720p
+  relieves it, and a stream_budget knob is the S26-first-half follow-up;
+  (c) is architectural — the Series renderer is RT-centric and the no-rt
+  stubs return misses ⇒ dark nights and missing reflections; the biggest
+  gap (S23 and beyond). With the PS3-grade acceptance, the cheap fix is
+  exposure/ambient lifts rather than faking RT. Settings-only lever for
+  tonight: the title's own exposure/brightness (settings.ini exposure=0.0;
+  raise it in-game F10) lifts night visibility with zero code. Backlog
+  order after the release gate changes to: S23 (night usefulness), S26
+  first half (stream/VRAM knob), then S24/S25/S27. Playable recommendation
+  until then: stable + 720p + FG off (+ exposure up for night). No code
+  tonight.
 - **E33 — the stream-budget lever is dead for S12:** `--stream-budget 2000`
   (options.ini) lowered the pool budget 3977→2000 MB with category budgets
   following, but the title's view-heap reservation stayed
