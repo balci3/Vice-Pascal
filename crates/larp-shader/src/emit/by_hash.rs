@@ -79,6 +79,13 @@ pub(crate) fn replace_code(code: &mut [u8]) {
     }
 }
 
+/// Whether any [`CODE`] rule applies to a program's GFX10 code as stored on
+/// this host: a strip that changes the code (the postfx strips, `emit::postfx`)
+/// must leave such a program as it is, since the rule is keyed by those bytes.
+pub(crate) fn code_ruled(code: &[u8]) -> bool {
+    code_rules(code).next().is_some()
+}
+
 /// The FNV-1a (64-bit) of a program's code as stored: with the code's length, the key of a
 /// [`Code`] rule.
 pub fn code_key(bytes: &[u8]) -> u64 {

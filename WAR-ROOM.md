@@ -1623,6 +1623,26 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   hitch run were lost to the play.log rewrite trap again (owner ran epoch
   after) — next hitch run must copy the log immediately; the daytime
   verdict stands on the overlay numbers.
+- **E83 — V-front landed: exposure shoulder + postfx strips (vignette/DOF);
+  C2 killed honestly with a build plan; build `0A4C3FE7` = `bin\larp-vis.exe`
+  (2026-12-12 ~11:00 TR).** (a) `LARP_EXPOSURE_SOFT` (planes.rs:160-178,
+  owner-verified: at 0 EV / mul=1 the shoulder is an IEEE identity ⇒ legacy
+  byte-for-byte; only raised EV reads it) adds the filmic highlight
+  shoulder the washout needed — +EV no longer clips highlights flat.
+  (b) New `crates/larp-shader/src/emit/postfx.rs` (301 lines, 3 tests):
+  shape-matched GFX10 strips gated by `LARP_NO_VIGNETTE` / `LARP_NO_DOF`
+  (default = code byte-identical, unit-test-locked); honest scope limit:
+  the final composite `7c649c422f6208e4` is a full replacement shader so
+  its vignette branch is out of reach — documented in
+  shaders/replace/POSTFX-STRIPS.md with the build.rs 4th-pass plan.
+  (c) C2 (0.35 ambient) KILLED for now with evidence: 36 sites in 6
+  no-rt HLSL files, WAR-ROOM E10 says 0.35 was a DELIBERATE v1.6 fix so
+  the default stays; runtime DXIL byte-patch rejected (LLVM VBR6 bit-field,
+  digest/cache risk); the gated `no-rt-c2/` DXIL-pair plan is written in
+  shaders/replace/AMBIENT-C2.md (97 lines, satır numaralı, A/B protokollü)
+  for a future session. Cache rekey warning: first launch of a vis build
+  retranslates shaders once (short hitch), then normal. Tests larp-shader
+  19/19 + larp-gpu 78/78; vehicle series-s-vis.cmd; whitelist +4 env.
 - **E76 — S35 landed: tight ring reservation `C8CEE5AC` as `larp-tight.exe`;
   police-scene discrimination protocol armed (2026-12-12 ~01:20 TR).**
   deepseek corrected the finding while fixing it: 256 = D3D12 spec

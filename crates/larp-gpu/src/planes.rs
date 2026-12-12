@@ -36,6 +36,7 @@ cbuffer Params : register(b0) {
     float paper_white_nits;
     uint flags;
     float shadow_lift;
+    float exposure_soft;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -85,7 +86,13 @@ float4 texel(Corner c) : SV_Target {
             }
             col.rgb = linear_to_pq(lin);
         } else {
-            float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
+            // A shoulder (`exposure_soft`, 0..1): the dark parts take the whole
+            // gain and white stays white, where the plain gain clips everything
+            // above 1/gain (at +0.5 EV, a sunlit floor or wall, the same as
+            // white). At 0 EV the gain and the shoulder are both identities.
+            float3 lin = pow(max(col.rgb, 0.0), 2.2);
+            float k = exposure_mul > 1.0 ? saturate(exposure_soft) * (exposure_mul - 1.0) : 0.0;
+            lin = lin * exposure_mul / (1.0 + k * lin);
             if (shadow_lift > 0.0) {
                 float lum = dot(lin, float3(0.2126, 0.7152, 0.0722));
                 float dark_w = pow(saturate(1.0 - lum * 3.0), 2.5);
@@ -144,6 +151,30 @@ pub fn ask_exposure(ev: f64) {
 /// Current exposure offset in EV.
 pub fn exposure_ev() -> f32 {
     f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
+}
+
+/// How much of a raised exposure rolls off into white instead of clipping
+/// (`LARP_EXPOSURE_SOFT`, 0 = the plain gain, 1 = white stays white; default
+/// 1). Only a raised exposure (`exposure_mul > 1`) reads it: at 0 EV the
+/// shoulder is an identity and the picture is byte-for-byte the legacy one.
+fn parse_exposure_soft(raw: Option<&str>) -> f32 {
+    raw.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(1.0, |v| v.clamp(0.0, 1.0))
+}
+
+/// The shoulder's strength, stored as f32 bits.
+fn exposure_soft_cell() -> &'static AtomicU32 {
+    static SET: OnceLock<AtomicU32> = OnceLock::new();
+    SET.get_or_init(|| {
+        let raw = std::env::var("LARP_EXPOSURE_SOFT").ok();
+        let soft = parse_exposure_soft(raw.as_deref());
+        AtomicU32::new(soft.to_bits())
+    })
+}
+
+pub(crate) fn exposure_soft() -> f32 {
+    f32::from_bits(exposure_soft_cell().load(Ordering::Relaxed))
 }
 
 /// Whether a non-zero exposure offset is currently active.
@@ -221,7 +252,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 4,
+                        Num32BitValues: 5,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -261,6 +292,12 @@ impl Pass {
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
+            tracing::info!(
+                ev = exposure_ev(),
+                exposure_mul = exposure_ev().exp2(),
+                soft = exposure_soft(),
+                "present planes: live exposure (LARP_EXPOSURE) and shoulder (LARP_EXPOSURE_SOFT)"
+            );
             Ok(Pass {
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
@@ -429,7 +466,14 @@ pub(crate) fn record(
             0
         };
         let shadow_lift = if blend { 0.0f32 } else { shadow_lift(&host.device) };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, shadow_lift.to_bits()];
+        let exposure_soft = if blend { 1.0f32 } else { exposure_soft() };
+        let constants = [
+            exposure_mul.to_bits(),
+            paper_white.to_bits(),
+            flags,
+            shadow_lift.to_bits(),
+            exposure_soft.to_bits(),
+        ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
@@ -487,5 +531,16 @@ mod tests {
         assert_eq!(parse_shadow_lift(Some("0"), false), 0.0);
         assert_eq!(parse_shadow_lift(Some("2.5"), true), MAX_SHADOW_LIFT);
         assert_eq!(parse_shadow_lift(Some("-0.5"), false), 0.0);
+    }
+
+    #[test]
+    fn exposure_shoulder_defaults_to_one_and_clamps() {
+        assert_eq!(parse_exposure_soft(None), 1.0);
+        assert_eq!(parse_exposure_soft(Some("0")), 0.0);
+        assert_eq!(parse_exposure_soft(Some("0.5")), 0.5);
+        assert_eq!(parse_exposure_soft(Some("2.5")), 1.0);
+        assert_eq!(parse_exposure_soft(Some("-1")), 0.0);
+        assert_eq!(parse_exposure_soft(Some("nan")), 1.0);
+        assert_eq!(parse_exposure_soft(Some("not a number")), 1.0);
     }
 }
