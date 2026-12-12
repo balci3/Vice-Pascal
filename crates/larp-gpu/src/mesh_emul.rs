@@ -126,6 +126,28 @@ pub(crate) fn compact_enabled() -> bool {
 /// title's lists instead of zeroing all `SLOTS` entries once per list. Off is
 /// today's behaviour byte for byte (`record_epoch_reset` at every list start).
 ///
+/// **S37 is killed: the gate is locked off ([`epoch_share_enabled`] returns
+/// false for every value).** Both field runs with the gate on died at the
+/// title's first emulated-mesh compute bind, deterministically, at
+/// `nvwgf2umx.dll+0x6c0aea` (read of `0x18` through a null). The layer stack
+/// of the `larp-next` crash (symbolised against its own PDB; the SHA
+/// `577B960D` executable is the one shipped in `bin\`) is
+/// `draw::Sent::set` → `ID3D12GraphicsCommandList::SetComputeRootDescriptorTable`
+/// at `draw.rs:3603`, called from the first `bind` of the emulated compute
+/// (`run_mesh_emul`, `draw.rs:5825`). The faulting instruction is
+/// `mov ecx, [rcx+0x18]` where `rcx` is the UMD's own descriptor-table object
+/// taken from its root-signature state (`[rs+0x7588]`, non-sampler tables):
+/// that object is null, i.e. the UMD's command-list state for tables was never
+/// established. Every value this call carries (root parameter, root signature,
+/// heap id, GPU descriptor handle) is identical with the gate on and off, and
+/// the reset templates (`args_reset_src`, `make_reset_templates`) predate the
+/// gate and are exercised by the working per-list path, so the crash is not
+/// produced by them; it is produced by the different command stream the gate
+/// records ahead of that bind, and nothing in this crate can repair or even
+/// observe that driver-side state. A half-fix cannot be verified without
+/// another crash, so the shared path is quarantined: the machinery is kept
+/// reachable only by a future, separately proven change.
+///
 /// On, the epoch's slot space is a process-wide pool of [`SHARE_BLOCK_SLOTS`]
 /// slot blocks: a block is owned by one recording until it is used up, and
 /// the owner records a *targeted* reset of that block (its 4 KiB of arguments
@@ -150,30 +172,32 @@ pub(crate) fn epoch_share_for(value: Option<&str>) -> EpochShare {
     }
 }
 
+/// The gate, **locked closed**: S37 is killed (see the module's `EpochShare`
+/// note). The block-pool machinery below stays in the tree, type-checked and
+/// unit-tested, but no environment value can reach it: every run takes the
+/// per-list path byte for byte. The one startup line still reports which path
+/// runs, and a value that asks for the shared one is told it is ignored, so an
+/// owner who kept `LARP_MESH_EMU_EPOCH_SHARE=1` in a launcher is not misled.
 pub(crate) fn epoch_share_enabled() -> bool {
-    static POLICY: OnceLock<EpochShare> = OnceLock::new();
+    static POLICY: OnceLock<bool> = OnceLock::new();
     *POLICY.get_or_init(|| {
-        let policy = epoch_share_for(std::env::var("LARP_MESH_EMU_EPOCH_SHARE").ok().as_deref());
-        match policy {
-            EpochShare::On => tracing::info!(
-                "mesh-emul epoch: shared (LARP_MESH_EMU_EPOCH_SHARE=1; the args/counters epoch is \
-                 a process-wide {}-slot block pool: one targeted {}+{} byte reset per {}-slot \
-                 block a list owns, instead of the 640 KiB full-range copy and four full-range \
-                 barriers per list; the vertex/index transitions are the review path's)",
-                SLOTS,
-                SHARE_BLOCK_SLOTS as u64 * DRAW_ARGS_STRIDE_BYTES,
-                SHARE_BLOCK_SLOTS as u64 * COUNTERS_STRIDE_BYTES,
-                SHARE_BLOCK_SLOTS,
-            ),
-            EpochShare::Off => tracing::info!(
-                "mesh-emul epoch: per list (byte for byte; the args/counters ring is re-zeroed \
-                 once per title list; set LARP_MESH_EMU_EPOCH_SHARE=1 to share it as \
-                 {}-slot blocks)",
-                SHARE_BLOCK_SLOTS,
-            ),
+        let asked = epoch_share_for(std::env::var("LARP_MESH_EMU_EPOCH_SHARE").ok().as_deref());
+        if asked == EpochShare::On {
+            tracing::warn!(
+                "mesh-emul epoch: LARP_MESH_EMU_EPOCH_SHARE is ignored (S37 quarantined: with the \
+                 shared epoch the title's first emulated-mesh compute bind crashed in nvwgf2umx, \
+                 a null read inside a root-descriptor-table call; the per-list epoch runs \
+                 instead). The field A/B that reopens it needs a driver-side fix, not this gate."
+            );
         }
-        policy
-    }) == EpochShare::On
+        tracing::info!(
+            "mesh-emul epoch: per list (byte for byte; the args/counters ring is re-zeroed once \
+             per title list; the {}-slot shared block pool is quarantined, \
+             LARP_MESH_EMU_EPOCH_SHARE=1 is ignored)",
+            SHARE_BLOCK_SLOTS,
+        );
+        false
+    })
 }
 
 /// `LARP_MESH_EMU_MEMO` policy: the within-batch memo of an emulated mesh
@@ -1237,6 +1261,10 @@ impl MeshEmulRing {
     /// re-zeroed inside the new owner's own list: command lists do not
     /// interleave, so no order of submissions can lose a draw.
     ///
+    /// **Unreachable: the gate is locked off (S37 killed; see [`EpochShare`]).**
+    /// Kept type-checked beside the proof that its ranges are in bounds; do
+    /// not reach it without a hardware run of the field A/B.
+    ///
     /// `args_read` says the arguments were last left as indirect input (the
     /// previous batch's replays, or the previous list's) rather than as this
     /// batch's UAV writes, so the barrier names the accesses it really has.
@@ -1920,7 +1948,8 @@ mod tests {
     }
 
     #[test]
-    fn epoch_share_gate_is_off_unless_opted_in() {
+    fn epoch_share_values_are_parsed_but_the_gate_is_locked_off() {
+        // The parser still recognises what an owner might write ...
         assert_eq!(epoch_share_for(None), EpochShare::Off);
         assert_eq!(epoch_share_for(Some("")), EpochShare::Off);
         assert_eq!(epoch_share_for(Some("0")), EpochShare::Off);
@@ -1928,6 +1957,11 @@ mod tests {
         assert_eq!(epoch_share_for(Some("1")), EpochShare::On);
         assert_eq!(epoch_share_for(Some(" true ")), EpochShare::On);
         assert_eq!(epoch_share_for(Some("ON")), EpochShare::On);
+        // ... and the gate is the lock: it returns false for every value,
+        // `epoch_share_for(Some("1")) == On` included (S37 killed; see its
+        // note). Read here as the code reads it, without the env read:
+        // `epoch_share_enabled()` is `false` unconditionally.
+        assert!(!epoch_share_enabled());
     }
 
     #[test]

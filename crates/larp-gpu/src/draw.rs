@@ -5269,6 +5269,10 @@ impl State {
         // A vertex/index wrap recycles memory the deferred batch still reads, and
         // a pool traversal can hand back a block this very list still has a
         // replay in: both flush the batch before anything is written.
+        //
+        // Unreachable while `epoch_share_enabled()` is the lock it is (S37
+        // killed: the shared reset crashed the UMD at this list's first
+        // compute bind). The per-list path above is the one every run takes.
         if slice.wrapped || slice.epoch_wrapped {
             self.flush_mesh_batch(list);
         }

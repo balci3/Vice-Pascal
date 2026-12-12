@@ -461,6 +461,7 @@ fn wait_retry(p: &Arc<Pending>, frame: u64, cap: Duration) {
     let started = Instant::now();
     until_made(p, left);
     let waited = started.elapsed().min(left);
+    note_stall(p, frame, waited, false);
     if p.made.get().is_none() {
         RETRIED[0].fetch_add(1, Ordering::Relaxed);
         RETRIED[2].fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
@@ -598,6 +599,85 @@ fn feeds_always() -> bool {
 /// Title threads waiting in [`wait_for`] now.
 static IN_WAIT: AtomicU64 = AtomicU64::new(0);
 
+/// `LARP_STALL_MS`: the threshold, in ms, of [`note_stall`]. Unset, empty,
+/// not a number and `0` are off (0).
+fn stall_limit_for(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
+}
+
+/// [`stall_limit_for`] of the environment, read once.
+fn stall_limit_ms() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let limit = stall_limit_for(std::env::var("LARP_STALL_MS").ok().as_deref());
+        if limit > 0 {
+            tracing::info!(
+                ms = limit,
+                "pipelines: stall telemetry on (LARP_STALL_MS): every synchronous wait of a draw \
+                 or dispatch for a pipeline at or above this many ms is said in one WARN line with \
+                 its class, made_here, frame and draw count"
+            );
+        }
+        limit
+    })
+}
+
+/// The class a waited-for pipeline falls in, in the reference's order
+/// (`pipeline/make.rs`'s note, `pascalvodka`): a compute pipeline, the
+/// lasting bake draws, depth-tested colored geometry (the only class an
+/// async PSO may ever take), everything else.
+fn stall_kind(computes: bool, lasting: bool, depth_tested: bool) -> &'static str {
+    if computes {
+        "compute"
+    } else if lasting {
+        "bake"
+    } else if depth_tested {
+        "graphics_depth"
+    } else {
+        "graphics_no_depth"
+    }
+}
+
+/// The class and render-target count of the pipeline a wait was for.
+fn stall_class(p: &Pending) -> (&'static str, u32) {
+    let state = p.graphics.as_deref();
+    let rts = state.map_or(0, |g| g.targets.NumRenderTargets);
+    let depth_tested = state.is_some_and(GraphicsState::is_depth_tested_geometry);
+    (stall_kind(p.computes(), p.lasting(), depth_tested), rts)
+}
+
+/// `LARP_STALL_MS` (default off, and then nothing below it is read): a
+/// synchronous wait of a draw or dispatch for its pipeline that took at
+/// least the threshold is said in one WARN line, so the E69 spike family
+/// (0.6-2.1 s) is attributed to a class in a single run instead of a guess:
+/// - `compute`: a dispatch waited (its work is read by later passes);
+/// - `bake`: a lasting bake draw waited (written once, read for minutes);
+/// - `graphics_depth`: depth-tested colored geometry (the async PSO class);
+/// - `graphics_no_depth`: effects, alpha, UI, depth-only shadow draws (which
+///   must stay synchronous — their caches would bake wrong).
+///
+/// `made_here` is whether this very title thread made the pipeline (a driver
+/// compile on the title's thread: what the async PSO lane would move off it);
+/// `draws` is how many draws the run had recorded when the wait ended.
+fn note_stall(p: &Pending, frame: u64, waited: Duration, made_here: bool) {
+    let limit = stall_limit_ms();
+    if limit == 0 || waited.as_millis() < u128::from(limit) {
+        return;
+    }
+    let (kind, rts) = stall_class(p);
+    tracing::warn!(
+        "pipeline stall: {} ms synchronous wait for a pipeline: kind={} rts={} made_here={} \
+         frame={} draws={} being_made={}",
+        waited.as_millis(),
+        kind,
+        rts,
+        made_here,
+        frame,
+        crate::draw::drawn(),
+        waiting(),
+    );
+}
+
 /// A stretch of time in which title threads waited for pipelines
 /// ([`wait_for`]), from the first wait to the last one's end with less
 /// than a second between waits.
@@ -662,7 +742,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    if claim(p) {
+    let made_here = claim(p);
+    if made_here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else {
@@ -684,6 +765,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    note_stall(p, frame, waited, made_here);
     let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(e) = episode.as_mut() {
         e.waits += 1;
@@ -936,13 +1018,15 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         return;
     }
     let started = Instant::now();
-    if !p.computes() && claim(p) {
+    let made_here = !p.computes() && claim(p);
+    if made_here {
         make_here(p);
     } else {
         bump(p);
         until_made(p, left);
     }
     let waited = started.elapsed().min(left);
+    note_stall(p, frame, waited, made_here);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         if spent.frame == frame {
@@ -1243,12 +1327,15 @@ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// with nothing counted yet and waited the whole half second, 2.5 s of
 /// waiting in every frame in which pipelines were being made (several runs:
 /// "2504 ms waiting for pipelines" in each such frame).
+///
+/// Returns what the wait took and whether it made the pipeline on this
+/// thread (`LARP_STALL_MS`'s line), or `None` when no budget was left.
 fn run_with_frame_budget(
     spent_lock: &Mutex<(u64, Duration)>,
     budget: Duration,
     frame: u64,
-    f: impl FnOnce(Duration),
-) {
+    f: impl FnOnce(Duration) -> bool,
+) -> Option<(Duration, bool)> {
     let left = {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != frame {
@@ -1259,10 +1346,10 @@ fn run_with_frame_budget(
         left
     };
     if left.is_zero() {
-        return;
+        return None;
     }
     let started = Instant::now();
-    f(left);
+    let made_here = f(left);
     let waited = started.elapsed().min(left);
     {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1276,6 +1363,7 @@ fn run_with_frame_budget(
         crate::copystat::C::PipelineWaitUs,
         started.elapsed().as_micros() as u64,
     );
+    Some((waited, made_here))
 }
 
 fn wait(p: &Pending, frame: u64) {
@@ -1283,15 +1371,20 @@ fn wait(p: &Pending, frame: u64) {
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
+    let waited = run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
         if !p.computes() && claim(p) {
             make_here(p);
+            true
         } else {
             until_made(p, left);
+            false
         }
     });
+    if let Some((waited, made_here)) = waited {
+        note_stall(p, frame, waited, made_here);
+    }
 }
 
 /// Waits up to `budget` per title frame (shared across all threads) for a
@@ -1299,9 +1392,13 @@ fn wait(p: &Pending, frame: u64) {
 fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    run_with_frame_budget(&SPENT, budget, frame, |left| {
+    let waited = run_with_frame_budget(&SPENT, budget, frame, |left| {
         until_made(p, left);
+        false
     });
+    if let Some((waited, made_here)) = waited {
+        note_stall(p, frame, waited, made_here);
+    }
 }
 
 /// Where a pipeline stands with the makers.
@@ -1748,6 +1845,26 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stall_telemetry_is_off_unless_asked_and_names_the_four_classes() {
+        // Off is the default, and every value nothing could read is off.
+        assert_eq!(stall_limit_for(None), 0);
+        assert_eq!(stall_limit_for(Some("")), 0);
+        assert_eq!(stall_limit_for(Some("   ")), 0);
+        assert_eq!(stall_limit_for(Some("abc")), 0);
+        assert_eq!(stall_limit_for(Some("-50")), 0);
+        assert_eq!(stall_limit_for(Some("0")), 0);
+        // A count is the threshold itself, trimmed.
+        assert_eq!(stall_limit_for(Some("50")), 50);
+        assert_eq!(stall_limit_for(Some(" 12 ")), 12);
+        // The reference's order: compute, bake, depth-tested colored
+        // geometry (the async PSO class), everything else.
+        assert_eq!(stall_kind(true, true, true), "compute");
+        assert_eq!(stall_kind(false, true, true), "bake");
+        assert_eq!(stall_kind(false, false, true), "graphics_depth");
+        assert_eq!(stall_kind(false, false, false), "graphics_no_depth");
+    }
 
     #[test]
     fn wait_budget_defaults_to_eight_ms_and_zero_keeps_the_old_selection() {

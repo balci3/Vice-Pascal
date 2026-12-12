@@ -1643,6 +1643,33 @@ launchers `series-s*.cmd`. Line refs are into `play.log.err` unless noted.
   for a future session. Cache rekey warning: first launch of a vis build
   retranslates shaders once (short hitch), then normal. Tests larp-shader
   19/19 + larp-gpu 78/78; vehicle series-s-vis.cmd; whitelist +4 env.
+- **E84 — S37 KILLED WITH HONOR + stall telemetry landed; build
+  `96DC4807` = new `bin\larp-next.exe` (2026-12-12 ~12:30 TR).** The epoch
+  crash root cause was proven by PDB symbols + UMD disassembly, not
+  guesswork: the AV is `ID3D12GraphicsCommandList::SetComputeRootDescriptorTable`
+  (draw.rs:3603 bind, first emulated-mesh compute bind) hitting a NULL
+  root-signature/table object INSIDE nvwgf2umx (`mov ecx,[rcx+18h]`,
+  rcx=0); all four code-side suspects eliminated (reset-src predates S37,
+  barrier ranges exactly at budget, EpochBlocks ordering test-proven,
+  share-head barriers identical to legacy) ⇒ the fault is driver-side
+  state left by the shared path's different command flow, unfixable
+  without a field crash to verify against ⇒ per discipline S37 was
+  KILLED: `epoch_share_enabled()` unconditionally false (owner-verified
+  mesh_emul.rs:181-189: env still parsed, askers get a WARN, machinery
+  stays type-checked+tested but unreachable, every run byte-for-byte
+  per-list). Stall telemetry (`LARP_STALL_MS`, make.rs:602-662 + five
+  wait sites) ports the pascalvodka ≥50 ms classifier: kind =
+  compute/bake/graphics_depth/graphics_no_depth + made_here + draws +
+  being_made in one WARN per over-threshold wait; off = byte-inert
+  (owner-verified :604-615). This is the E69 spike-family classifier:
+  `graphics_depth + made_here=true` under a hitch line ⇒ async-PSO gate
+  is the real fix; `graphics_no_depth`/`compute`/`bake` ⇒ worker/prewarm
+  lane; `made_here=false` ⇒ worker scheduling. Tests larp-gpu 79/79 +
+  larp-shader 19/19; diff +196/−30 over 4 files, draw.rs hunk = comment
+  only, #433/retain/S4 untouched, V-front files clean. series-s-hitch.cmd
+  now carries LARP_STALL_MS=200 (the one-run attribution protocol);
+  whitelist + LARP_STALL_MS. Old larp-next (577B960D, crash-capable gate)
+  replaced in bin.
 - **E76 — S35 landed: tight ring reservation `C8CEE5AC` as `larp-tight.exe`;
   police-scene discrimination protocol armed (2026-12-12 ~01:20 TR).**
   deepseek corrected the finding while fixing it: 256 = D3D12 spec

@@ -268,6 +268,17 @@ impl GraphicsState {
         )
     }
 
+    /// Depth-tested colored geometry: a depth attachment is enabled and at
+    /// least one render target is written. `LARP_STALL_MS`'s
+    /// `graphics_depth` class — the only class an async PSO may ever take;
+    /// everything else (effects, alpha, UI, depth-only shadow draws) must
+    /// stay synchronous or its caches bake wrong.
+    pub(crate) fn is_depth_tested_geometry(&self) -> bool {
+        self.depth.DepthEnable.as_bool()
+            && self.depth_format != DXGI_FORMAT_UNKNOWN
+            && self.targets.NumRenderTargets > 0
+    }
+
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
         let d = &self.depth;
         D3D12_DEPTH_STENCIL_DESC1 {
