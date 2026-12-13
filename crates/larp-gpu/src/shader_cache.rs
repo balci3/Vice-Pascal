@@ -68,6 +68,9 @@ fn build() -> &'static [u8; 32] {
         // null slot that ends the title's slots there (it follows from the
         // host's own regions, `descriptor/host.rs`): a translation cached
         // with another clamp must not be served.
+        // Ensure host GPU capabilities (`wave32`, `emulates_mesh`, `nvidia`)
+        // are initialized before baking them into the cache key.
+        let _ = crate::host::host();
         crate::descriptor::host::probe_view_limit();
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
@@ -198,6 +201,7 @@ fn cached(
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
+        converter.ran.store(false, Ordering::Relaxed);
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;

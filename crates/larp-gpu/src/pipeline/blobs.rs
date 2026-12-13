@@ -364,10 +364,18 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
     header
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WarmMode {
+    Off,
+    GraphicsOnly,
+    All,
+}
+
 thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
-    static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    static WARMING: std::cell::Cell<(WarmMode, bool)> =
+        const { std::cell::Cell::new((WarmMode::Off, false)) };
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -377,9 +385,19 @@ thread_local! {
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
-    WARMING.set((warming, false));
+    let mode = if warming { WarmMode::GraphicsOnly } else { WarmMode::Off };
+    WARMING.set((mode, false));
     let made = make();
-    let (_, passed) = WARMING.replace((false, false));
+    let (_, passed) = WARMING.replace((WarmMode::Off, false));
+    (made, passed)
+}
+
+/// Like [`unless_on_disk`], but also skips already-cached compute pipelines
+/// (used by offline `larp precompile` so cached compute PSOs do not accumulate in VRAM).
+pub(crate) fn unless_on_disk_all<T>(make: impl FnOnce() -> T) -> (T, bool) {
+    WARMING.set((WarmMode::All, false));
+    let made = make();
+    let (_, passed) = WARMING.replace((WarmMode::Off, false));
     (made, passed)
 }
 
@@ -520,8 +538,14 @@ fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
-        WARMING.set((true, true));
+    let warm_mode = WARMING.get().0;
+    let skip_cached = match warm_mode {
+        WarmMode::Off => false,
+        WarmMode::GraphicsOnly => kind != "compute",
+        WarmMode::All => true,
+    };
+    if skip_cached && store.is_some_and(|store| store.on_disk(name)) {
+        WARMING.set((warm_mode, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }

@@ -68,6 +68,9 @@ pub(crate) struct Shader {
     /// Whether this shader's container is persisted in `created-shaders.bin`
     /// (loaded from disk or appended by `created::save`).
     on_disk: std::sync::atomic::AtomicBool,
+    /// Computed once from the raw container bytes so `of_builder` stays accurate
+    /// even after `container` is released from RAM.
+    is_builder: bool,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -113,12 +116,14 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let is_builder = stage == "compute" && is_builder_container(bytes);
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 container_len: bytes.len(),
                 container: std::sync::RwLock::new(Some(bytes.to_vec())),
                 on_disk: std::sync::atomic::AtomicBool::new(false),
+                is_builder,
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
             })
@@ -463,6 +468,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container_len: 0,
         container: std::sync::RwLock::new(None),
         on_disk: std::sync::atomic::AtomicBool::new(true),
+        is_builder: false,
         translated,
         quad: OnceLock::new(),
     }))
@@ -533,22 +539,18 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
 /// pipelines are created by the DLL as any other; none gets a host pipeline, and a dispatch of
 /// one is dropped (`draw.rs`).
 /// Whether `shaders` are a pipeline of the structure builder.
-fn of_builder(shaders: &[Arc<Shader>]) -> bool {
+fn is_builder_container(bytes: &[u8]) -> bool {
     use larp_shader::{Container, FourCC};
-    let [shader] = shaders else { return false };
-    if shader.stage != "compute" {
+    let Ok(c) = Container::parse(bytes) else {
         return false;
-    }
-    shader
-        .with_container(|bytes| {
-            let Ok(c) = Container::parse(bytes) else {
-                return false;
-            };
-            c.part(FourCC::DXIL)
-                .and_then(|part| larp_shader::native_programs(part.data).ok())
-                .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
-        })
-        .unwrap_or(false)
+    };
+    c.part(FourCC::DXIL)
+        .and_then(|part| larp_shader::native_programs(part.data).ok())
+        .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+}
+
+fn of_builder(shaders: &[Arc<Shader>]) -> bool {
+    matches!(shaders, [shader] if shader.is_builder)
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
@@ -666,7 +668,7 @@ pub(crate) fn bound(this: This) {
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
-pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn host_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
@@ -678,7 +680,7 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// pixel stage that kills by the mask where it has none, and the sample mask
 /// all enabled (the quad mask takes the pipeline's place). Queued on first use;
 /// `None` while it is being made, or if it cannot be made.
-pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn quad_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
@@ -974,12 +976,22 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
-        if let Some(stage) = stage {
-            // SAFETY: a shader subobject has its bytecode at +8.
-            let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
-            shaders.extend(copy(stage, code));
+        if at.checked_add(size).is_none_or(|end| end > desc.size) {
+            tracing::warn!(
+                kind,
+                at,
+                size,
+                total = desc.size,
+                "pipeline subobject: truncated stream, stopping"
+            );
+            break;
         }
-        // SAFETY: a whole subobject of this kind, `size` bytes, lies at `at`.
+        if let Some(stage) = stage {
+            // SAFETY: shader subobject is 24 bytes (8 + sizeof(Bytecode)) and fits inside `desc.size`.
+            let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
+            shaders.extend(copy(stage, &code));
+        }
+        // SAFETY: `at + size <= desc.size` verified above.
         unsafe {
             if graphics.read(kind, desc.stream.add(at)) {
                 record.subobject(kind, desc.stream.add(at), size);
@@ -1018,6 +1030,11 @@ pub mod precompile;
 /// (`blobs::save_soon`); called by the host's sweep.
 pub(crate) fn save_lists_soon() {
     blobs::save_soon();
+}
+
+/// Reclaims fence-completed evicted PSOs and enforces the resident VRAM PSO budget.
+pub(crate) fn tick_vram_queue(current_frame: u64, completed_sub: u64, started_sub: u64, run_eviction: bool) {
+    make::tick_vram_queue(current_frame, completed_sub, started_sub, run_eviction);
 }
 
 /// The pipelines' part of the report when the host device is removed
@@ -1183,6 +1200,7 @@ mod tests {
             container_len: payload.len(),
             container: std::sync::RwLock::new(Some(payload.clone())),
             on_disk: std::sync::atomic::AtomicBool::new(false),
+            is_builder: false,
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         };
@@ -1217,6 +1235,7 @@ mod tests {
             container_len: payload.len(),
             container: std::sync::RwLock::new(Some(payload.clone())),
             on_disk: std::sync::atomic::AtomicBool::new(true),
+            is_builder: false,
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         };

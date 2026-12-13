@@ -100,17 +100,24 @@ impl Record {
         let Some(state) = &mut self.state else { return };
         let mut data = Vec::new();
         if kind == INPUT_LAYOUT {
-            // SAFETY: an input layout's description lies at +8; its
-            // elements and their names are the title's, alive for the call.
+            if size < 8 + std::mem::size_of::<D3D12_INPUT_LAYOUT_DESC>() {
+                return;
+            }
+            // SAFETY: an input layout's description lies at +8 and fits inside `size`;
+            // its elements and their names are the title's, alive for the call.
             unsafe {
                 let layout = at.add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().read_unaligned();
-                if layout.pInputElementDescs.is_null() {
+                if layout.pInputElementDescs.is_null() || layout.NumElements == 0 {
                     return;
                 }
                 let elements = std::slice::from_raw_parts(layout.pInputElementDescs, layout.NumElements as usize);
                 data.extend_from_slice(&layout.NumElements.to_le_bytes());
                 for e in elements {
-                    let name = CStr::from_ptr(e.SemanticName.0.cast()).to_bytes();
+                    let name = if e.SemanticName.0.is_null() {
+                        &[][..]
+                    } else {
+                        CStr::from_ptr(e.SemanticName.0.cast()).to_bytes()
+                    };
                     data.extend_from_slice(&(name.len() as u32).to_le_bytes());
                     data.extend_from_slice(name);
                     for field in [
@@ -362,11 +369,17 @@ fn save_to(
             }
         },
     };
-    let (already_on_disk, new_shaders): (Vec<_>, Vec<_>) =
+    let (already_on_disk, candidate_shaders): (Vec<_>, Vec<_>) =
         fresh_shaders.into_iter().partition(|s| disk.shaders.contains(&s.hash));
     for s in &already_on_disk {
         s.mark_on_disk();
     }
+    // Only attempt to persist shaders whose raw container bytes are still resident;
+    // do not mark shaders without containers as present in `created-shaders.bin`.
+    let new_shaders: Vec<_> = candidate_shaders
+        .into_iter()
+        .filter(|s| s.with_container(|_| ()).is_some())
+        .collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
     if !new_shaders.is_empty() {
@@ -397,7 +410,8 @@ fn save_to(
     disk.keys.extend(new.into_iter().map(|(key, _)| key));
     if !new_quads.is_empty() {
         let written = OpenOptions::new().create(true).append(true).open(dir.join(QUADS_FILE)).and_then(|mut file| {
-            file.write_all(new_quads.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
+            file.write_all(new_quads.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())?;
+            file.sync_data()
         });
         match written {
             Ok(()) => disk.quads.extend(new_quads),

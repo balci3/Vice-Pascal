@@ -41,7 +41,7 @@
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -121,7 +121,11 @@ impl Figures {
     /// least [`TIGHT_MARGIN_LEAST`]; on larger cards, the budget less a
     /// sixteenth of it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
-        let margin = if self.budget <= TIGHT_BUDGET {
+        let margin = if self.budget <= SMALL_BUDGET {
+            // 6 GB / ~5.3 GiB DXGI budget cards cannot surrender 1.28 GiB to margin
+            // without starving streamed textures and spilling to shared PCIe RAM.
+            (self.budget / 7).max(SMALL_MARGIN_LEAST)
+        } else if self.budget <= TIGHT_BUDGET {
             (self.budget / 8).max(TIGHT_MARGIN_LEAST)
         } else {
             (self.budget / 16).max(MARGIN_LEAST)
@@ -130,10 +134,12 @@ impl Figures {
     }
 
     /// Maximum card memory use allowed when placing copies of title memory
-    /// ([`may_place`]): three fifths of the budget on cards at or below
-    /// [`TIGHT_BUDGET`], four fifths on larger cards.
+    /// ([`may_place`]): 40% on small (`<= 7 GiB`) cards so loose copies stay in
+    /// system RAM, 60% on [`TIGHT_BUDGET`] cards, 80% on larger cards.
     pub(crate) fn place_limit(&self) -> u64 {
-        if self.budget <= TIGHT_BUDGET {
+        if self.budget <= SMALL_BUDGET {
+            self.budget.saturating_mul(2) / 5
+        } else if self.budget <= TIGHT_BUDGET {
             self.budget.saturating_mul(3) / 5
         } else {
             self.budget / 10 * 8
@@ -142,25 +148,31 @@ impl Figures {
 
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
-    /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// textures of the next frames take with no heap made.
     pub(crate) fn reserve(&self) -> u64 {
-        if self.budget <= TIGHT_BUDGET {
-            // Tight cards (11 GB): a larger reserve keeps the streamed heaps
-            // from asking the system for a new heap mid-burst (an allocation
-            // stall shows as a frame-time spike) and leaves headroom so the
-            // kept-texture trim does not thrash at the target.
-            (self.budget / 8).clamp(768 << 20, 2 << 30)
+        if self.budget <= SMALL_BUDGET {
+            // Small VRAM cards (6 GB / ~5.3 GiB): keep a compact 192-384 MiB
+            // heap reserve instead of wasting 768 MiB on idle heap slack.
+            (self.budget / 16).clamp(SMALL_RESERVE_LEAST, SMALL_RESERVE_MOST)
+        } else if self.budget <= TIGHT_BUDGET {
+            // Tight cards (8-12 GB): keep a lean 256-512 MiB heap reserve
+            // instead of locking 768+ MiB idle while textures spill over PCIe.
+            (self.budget / 16).clamp(256 << 20, 512 << 20)
         } else {
             (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
         }
     }
 }
 
-/// Cards whose budget is at or below this threshold (12 GiB, covering 11 GB
-/// cards like GTX 1080 Ti at ~10.1 GiB DXGI budget) use tighter VRAM margins
-/// and copy placement limits to prevent PCIe shared-memory spill.
+/// Small-VRAM cards (6 GB GPUs with ~5.0-5.5 GiB DXGI budget).
+pub(crate) const SMALL_BUDGET: u64 = 7 << 30;
+/// Cards whose budget is at or below this threshold (12 GiB, covering 8-11 GB
+/// cards like RTX 4060 / GTX 1080 Ti) use tighter VRAM margins and copy limits.
 pub(crate) const TIGHT_BUDGET: u64 = 12 << 30;
+/// The least margin between the budget and the target on [`SMALL_BUDGET`] cards.
+const SMALL_MARGIN_LEAST: u64 = 640 << 20;
+const SMALL_RESERVE_LEAST: u64 = 192 << 20;
+const SMALL_RESERVE_MOST: u64 = 384 << 20;
 /// The least margin between the budget and the target on [`TIGHT_BUDGET`] cards.
 const TIGHT_MARGIN_LEAST: u64 = 1280 << 20;
 /// The least margin between the budget and the target on larger cards.
@@ -193,11 +205,16 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+    let vm = crate::host::host().and_then(|h| h.video_memory());
+    l.figures = vm.map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
     });
+    if let (Some(f), Some([_, _, _, shared_used])) = (l.figures, vm) {
+        let dist_scale = compute_stream_distance_scale(f.budget, f.used, f.target(), shared_used);
+        STREAM_DIST_SCALE.store(dist_scale.to_bits(), Relaxed);
+    }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
@@ -237,16 +254,28 @@ pub(crate) fn tight_budget() -> bool {
 /// (`apps/larp` `hooks.rs` `stream_band`); the title then drops the
 /// levels through its own jobs and sets its own views. Textures loaded
 /// whole with their resource have no bands and keep every level.
-static TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
+/// `u64::MAX` means automatic (derived from `LARP_TEXTURE_DROP` or VRAM budget).
+static TEXTURE_DROP: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Whether the title's band choice is the layer's (`stream_band` placed).
 static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The player's texture detail: `levels` below the title's choice.
+/// The player's explicit texture detail: `levels` below the title's choice.
 pub fn ask_texture_drop(levels: u32) {
-    let levels = levels.min(MOST_TEXTURE_DROP);
-    if TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
-        tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
+    ask_texture_drop_opt(Some(levels));
+}
+
+/// Sets the player's texture detail (`None` = automatic VRAM-aware selection).
+pub fn ask_texture_drop_opt(levels: Option<u32>) {
+    let raw = levels.map_or(u64::MAX, |l| u64::from(l.min(MOST_TEXTURE_DROP)));
+    if TEXTURE_DROP.swap(raw, Relaxed) != raw {
+        match levels {
+            Some(l) => tracing::info!(
+                "card memory: streamed textures {} levels below the title's choice",
+                l.min(MOST_TEXTURE_DROP)
+            ),
+            None => tracing::info!("card memory: streamed texture detail set to automatic"),
+        }
     }
 }
 
@@ -254,10 +283,109 @@ pub fn ask_texture_drop(levels: u32) {
 /// coarsest stays.
 const MOST_TEXTURE_DROP: u32 = 2;
 
+fn env_texture_drop() -> Option<u32> {
+    static ENV: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        let raw = std::env::var("LARP_TEXTURE_DROP").ok()?;
+        let t = raw.trim().to_ascii_lowercase();
+        if t.is_empty() || t == "auto" {
+            return None;
+        }
+        t.parse::<u32>().ok().map(|v| v.min(MOST_TEXTURE_DROP))
+    })
+}
+
+fn auto_texture_drop_for_budget(budget_bytes: Option<u64>) -> u32 {
+    match budget_bytes {
+        Some(b) if b <= SMALL_BUDGET => 1,
+        _ => 0,
+    }
+}
+
+fn auto_texture_drop() -> u32 {
+    static AUTO: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if let Some(&v) = AUTO.get() {
+        return v;
+    }
+    let Some(b) = budget().or_else(|| crate::host::host().and_then(|h| h.video_memory()).map(|m| m[0])) else {
+        return 0;
+    };
+    *AUTO.get_or_init(|| {
+        let drop = auto_texture_drop_for_budget(Some(b));
+        if drop > 0 {
+            tracing::info!(
+                budget_mb = b >> 20,
+                drop,
+                "card memory: small VRAM detected, automatically dropping {drop} streamed texture level(s)                  (set LARP_TEXTURE_DROP=0 or pick Texture Detail in F10 to override)"
+            );
+        }
+        drop
+    })
+}
+
 /// The levels below the title's choice; read at every band the title
 /// chooses.
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    let explicit = TEXTURE_DROP.load(Relaxed);
+    if explicit != u64::MAX {
+        return explicit as u32;
+    }
+    env_texture_drop().unwrap_or_else(auto_texture_drop)
+}
+
+/// Lock-free per-frame squared-distance multiplier for distant texture streaming
+/// (`apps/larp/src/hooks.rs` `stream_band`): >1.0 pulls mid/far mip transitions
+/// closer so distant surfaces stay coarser (saving VRAM/bandwidth) while nearby
+/// textures remain crisp and upgrade smoothly as you approach.
+static STREAM_DIST_SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+fn env_stream_dist_scale() -> Option<f32> {
+    static ENV: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        let raw = std::env::var("LARP_TEX_DIST_SCALE").ok()?;
+        let t = raw.trim().to_ascii_lowercase();
+        if t.is_empty() || t == "auto" {
+            return None;
+        }
+        t.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.25, 8.0))
+    })
+}
+
+/// Computes the adaptive squared-distance multiplier from current VRAM pressure.
+/// - `1.0` = title default
+/// - `1.75..4.0` = distant textures drop mip bands sooner, saving 0.5-1.5 GB VRAM
+///   while close-up textures stay sharp and stream in as you move closer.
+fn compute_stream_distance_scale(budget: u64, used: u64, target: u64, _shared_used: u64) -> f32 {
+    if let Some(fixed) = env_stream_dist_scale() {
+        return fixed;
+    }
+    let base: f32 = if budget <= SMALL_BUDGET {
+        1.5
+    } else if budget <= TIGHT_BUDGET {
+        1.15
+    } else {
+        1.0
+    };
+    if target == 0 {
+        return base;
+    }
+    // Scale distant mip compression strictly by LOCAL VRAM fullness (never by
+    // Windows shared-RAM baseline), so textures stay crisp while VRAM has headroom.
+    let ratio = used as f32 / target as f32;
+    let pressure = if ratio > 0.78 {
+        ((ratio - 0.78) / 0.24).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (base + pressure * 1.5).clamp(1.0, 3.0)
+}
+
+/// Current adaptive squared-distance multiplier for distant texture streaming.
+pub fn stream_distance_scale() -> f32 {
+    if let Some(fixed) = env_stream_dist_scale() {
+        return fixed;
+    }
+    f32::from_bits(STREAM_DIST_SCALE.load(Relaxed)).clamp(0.25, 8.0)
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -438,5 +566,32 @@ mod tests {
         let card_24g = Figures { budget: 24 * GIB, system: 24 * GIB, used: 0 };
         assert_eq!(card_24g.target(), 24 * GIB - (24 * GIB / 16));
         assert_eq!(card_24g.place_limit(), (24 * GIB) / 10 * 8);
+    }
+
+    #[test]
+    fn small_vram_cards_use_compact_margin_place_limit_and_reserve() {
+        // 6 GB GPU (~5.3 GiB DXGI budget).
+        let card_6g = Figures { budget: 5_427 * MIB, system: 5_427 * MIB, used: 0 };
+        assert_eq!(card_6g.target(), card_6g.budget - (card_6g.budget / 7));
+        assert_eq!(card_6g.place_limit(), card_6g.budget * 2 / 5);
+        assert_eq!(card_6g.reserve(), card_6g.budget / 16);
+        assert!(card_6g.reserve() <= SMALL_RESERVE_MOST);
+        assert_eq!(auto_texture_drop_for_budget(Some(card_6g.budget)), 1);
+        assert_eq!(auto_texture_drop_for_budget(Some(8 * GIB)), 0);
+    }
+
+    #[test]
+    fn adaptive_stream_distance_scale_ramps_with_vram_pressure() {
+        // Large card with low use stays at 1.0.
+        assert_eq!(compute_stream_distance_scale(16 * GIB, 8 * GIB, 15 * GIB, 0), 1.0);
+        // 10 GiB card with 5.4 GB used stays gentle (1.15x) even if Windows reports 1.1 GB shared.
+        let calm = compute_stream_distance_scale(10 * GIB, 5400 * MIB, 8800 * MIB, 1100 * MIB);
+        assert!((calm - 1.15).abs() < 0.01, "calm={calm}");
+        // Climbs smoothly only when local VRAM nears target.
+        let hot = compute_stream_distance_scale(10 * GIB, 8600 * MIB, 8800 * MIB, 1100 * MIB);
+        assert!(hot >= 2.2 && hot <= 3.0, "hot={hot}");
+        // 6 GiB card starts at 1.5x and caps cleanly at 3.0x.
+        let small_hot = compute_stream_distance_scale(5400 * MIB, 4600 * MIB, 4600 * MIB, 0);
+        assert!((small_hot - 3.0).abs() < 0.01, "small_hot={small_hot}");
     }
 }

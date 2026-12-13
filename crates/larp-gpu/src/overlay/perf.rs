@@ -20,29 +20,34 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// Toggles of the panel so far, odd while it shows; [`UNREAD`] until the
-/// environment was read.
+/// Toggles of the panel so far (`% 3`: 0 = hidden, 1 = compact FPS pill,
+/// 2 = full telemetry panel); [`UNREAD`] until the environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
 
 /// [`TOGGLES`], read from the environment the first time.
+/// `LARP_PERF_OVERLAY=1` starts in compact mode, `2` in detailed mode.
 fn toggles() -> u32 {
     let t = TOGGLES.load(Ordering::Acquire);
     if t != UNREAD {
         return t;
     }
-    let on = std::env::var("LARP_PERF_OVERLAY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
-    let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
+    let stage = match std::env::var("LARP_PERF_OVERLAY").as_deref().map(str::trim) {
+        Ok("2") => 2,
+        Ok("") | Ok("0") | Err(_) => 0,
+        Ok(_) => 1,
+    };
+    let _ = TOGGLES.compare_exchange(UNREAD, stage, Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
 
-/// Shows the panel if it is hidden, hides it if it shows.
+/// Cycles the performance HUD: Hidden -> Compact (Stage 1) -> Detailed (Stage 2) -> Hidden.
 pub fn toggle() {
     toggles();
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
     let _sampler = sampler::lock();
-    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
+    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 3 == 0 {
         super::hide_corner();
     }
 }
@@ -79,9 +84,9 @@ mod sampler {
     use crate::hostmem::{Place, Pool};
     use super::{BUSY, COPIED, Ordering, PRESENTS, TOGGLES, toggles};
 
-    /// The panel's width in characters. The graph has a bar for each three
-    /// pixels of it before scaling ([`GRAPH`] frames).
-    const COLUMNS: u16 = 30;
+    /// The panel's width in characters. Wide enough for Turkish/English labels
+    /// plus detailed values (e.g. "derleniyor" + "12 şimdi, 85133 sırada").
+    const COLUMNS: u16 = 36;
     const GRAPH: usize = COLUMNS as usize * 4;
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
@@ -120,12 +125,13 @@ mod sampler {
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
-        if toggles() % 2 == 0 {
+        if toggles() % 3 == 0 {
             return;
         }
         let mut held = lock();
         let t = TOGGLES.load(Ordering::Acquire);
-        if t % 2 == 0 {
+        let stage = t % 3;
+        if stage == 0 {
             return;
         }
         let now = Instant::now();
@@ -162,7 +168,14 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        super::super::show_in_corner(s.panel());
+        if stage == 1 {
+            let (fps_text, gen_text, ms_text) = s.compact_metrics();
+            super::super::show_corner_animated(std::sync::Arc::new(move |_w, _h, anim_t| {
+                Some(paint_compact_pill(&fps_text, gen_text.as_deref(), &ms_text, anim_t))
+            }));
+        } else {
+            super::super::show_in_corner(s.panel());
+        }
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -179,11 +192,37 @@ mod sampler {
         span(COLUMNS.saturating_sub(larp_core::i18n::display_width(&text) as u16), text, tone)
     }
 
-    /// A row of a label at the left and its value at the right.
+    /// Truncates `text` to at most `max_cols` display columns, adding `…` if cut.
+    fn fit_label(text: &str, max_cols: u16) -> String {
+        if larp_core::i18n::display_width(text) as u16 <= max_cols {
+            return text.to_owned();
+        }
+        let mut out = String::new();
+        let mut w = 0u16;
+        let limit = max_cols.saturating_sub(1);
+        for c in text.chars() {
+            let cw = larp_core::i18n::char_width(c) as u16;
+            if w + cw > limit {
+                break;
+            }
+            out.push(c);
+            w += cw;
+        }
+        if max_cols >= 1 {
+            out.push('…');
+        }
+        out
+    }
+
+    /// A row of a label at the left and its value at the right, guaranteed
+    /// never to overlap even with long localized labels or large counters.
     fn line(label: &str, value: impl Into<String>, tone: Tone) -> Row {
+        let value = value.into();
+        let val_w = larp_core::i18n::display_width(&value) as u16;
+        let max_label = COLUMNS.saturating_sub(val_w.saturating_add(1));
         Row {
             band: Band::Plain,
-            spans: vec![span(0, label, Tone::Dim), right(value, tone)],
+            spans: vec![span(0, fit_label(label, max_label), Tone::Dim), right(value, tone)],
         }
     }
 
@@ -283,7 +322,193 @@ mod sampler {
         }
     }
 
+    /// Draws a single ASCII string onto an RGBA buffer using the overlay's smoothed 10x18 font.
+    fn draw_ascii(buf: &mut [[u8; 4]], bw: u32, bh: u32, mut x: u32, y: u32, text: &str, col: [u8; 3]) {
+        for c in text.chars() {
+            if c == ' ' {
+                x += 8;
+                continue;
+            }
+            let g = super::super::font::glyph(c);
+            for (gy, row) in g.iter().enumerate() {
+                let py = y + gy as u32;
+                if py >= bh {
+                    continue;
+                }
+                for (gx, &on) in row.iter().enumerate() {
+                    if !on {
+                        continue;
+                    }
+                    let px = x + gx as u32;
+                    if px < bw {
+                        buf[(py * bw + px) as usize] = [col[0], col[1], col[2], 255];
+                    }
+                }
+            }
+            x += 11;
+        }
+    }
+
+    /// Blends a single pixel over `buf` with alpha `a` in `[0.0, 1.0]`.
+    fn blend_px(buf: &mut [[u8; 4]], bw: u32, bh: u32, x: i32, y: i32, col: [u8; 3], a: f32) {
+        if x < 0 || y < 0 || x >= bw as i32 || y >= bh as i32 || a <= 0.0 {
+            return;
+        }
+        let a = a.min(1.0);
+        let p = &mut buf[(y as u32 * bw + x as u32) as usize];
+        for i in 0..3 {
+            p[i] = (f32::from(p[i]) * (1.0 - a) + f32::from(col[i]) * a).round().clamp(0.0, 255.0) as u8;
+        }
+        p[3] = (f32::from(p[3]) + (255.0 - f32::from(p[3])) * a).round().clamp(0.0, 255.0) as u8;
+    }
+
+    /// Draws an anti-aliased line segment onto `buf`.
+    fn draw_seg(buf: &mut [[u8; 4]], bw: u32, bh: u32, (ax, ay): (f32, f32), (bx, by): (f32, f32), thick: f32, col: [u8; 3], a: f32) {
+        let (dx, dy) = (bx - ax, by - ay);
+        let len2 = (dx * dx + dy * dy).max(1e-5);
+        let r = thick * 0.5;
+        let x0 = (ax.min(bx) - r - 1.0).floor() as i32;
+        let x1 = (ax.max(bx) + r + 1.0).ceil() as i32;
+        let y0 = (ay.min(by) - r - 1.0).floor() as i32;
+        let y1 = (ay.max(by) + r + 1.0).ceil() as i32;
+        for py in y0.max(0)..=y1.min(bh as i32 - 1) {
+            for px in x0.max(0)..=x1.min(bw as i32 - 1) {
+                let fx = px as f32 + 0.5;
+                let fy = py as f32 + 0.5;
+                let s = (((fx - ax) * dx + (fy - ay) * dy) / len2).clamp(0.0, 1.0);
+                let d = ((fx - ax - s * dx).powi(2) + (fy - ay - s * dy).powi(2)).sqrt() - r;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    blend_px(buf, bw, bh, px, py, col, a * cov);
+                }
+            }
+        }
+    }
+
+    /// Draws a bold geometric display digit/symbol (Respondent-inspired) at `(x, y)`
+    /// with `scale` pixel size and a soft dark drop-shadow for readability over sunset art.
+    fn draw_respondent_char(
+        buf: &mut [[u8; 4]],
+        bw: u32,
+        bh: u32,
+        x: u32,
+        y: u32,
+        ch: char,
+        scale: u32,
+        col: [u8; 3],
+    ) -> u32 {
+        // 5x7 bold geometric display patterns.
+        let rows: [u8; 7] = match ch {
+            '0' => [0b01110, 0b11011, 0b11011, 0b11011, 0b11011, 0b11011, 0b01110],
+            '1' => [0b00110, 0b01110, 0b11110, 0b00110, 0b00110, 0b00110, 0b11111],
+            '2' => [0b01110, 0b11011, 0b00011, 0b00110, 0b01100, 0b11000, 0b11111],
+            '3' => [0b11110, 0b00011, 0b00011, 0b01110, 0b00011, 0b00011, 0b11110],
+            '4' => [0b00110, 0b01110, 0b11010, 0b11010, 0b11111, 0b00010, 0b00010],
+            '5' => [0b11111, 0b11000, 0b11110, 0b00011, 0b00011, 0b11011, 0b01110],
+            '6' => [0b01110, 0b11000, 0b11000, 0b11110, 0b11011, 0b11011, 0b01110],
+            '7' => [0b11111, 0b00011, 0b00110, 0b01100, 0b01100, 0b01100, 0b01100],
+            '8' => [0b01110, 0b11011, 0b11011, 0b01110, 0b11011, 0b11011, 0b01110],
+            '9' => [0b01110, 0b11011, 0b11011, 0b01111, 0b00011, 0b00011, 0b01110],
+            '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+            '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
+            _ => return 4 * scale,
+        };
+        let put = |buf: &mut [[u8; 4]], px: u32, py: u32, c: [u8; 3], a: u8| {
+            if px < bw && py < bh {
+                let dst = &mut buf[(py * bw + px) as usize];
+                let sa = f32::from(a) / 255.0;
+                dst[0] = (f32::from(dst[0]) * (1.0 - sa) + f32::from(c[0]) * sa) as u8;
+                dst[1] = (f32::from(dst[1]) * (1.0 - sa) + f32::from(c[1]) * sa) as u8;
+                dst[2] = (f32::from(dst[2]) * (1.0 - sa) + f32::from(c[2]) * sa) as u8;
+                dst[3] = dst[3].max(a);
+            }
+        };
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..5u32 {
+                if (bits >> (4 - rx)) & 1 == 1 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = x + rx * scale + sx;
+                            let py = y + ry as u32 * scale + sy;
+                            put(buf, px + 1, py + 1, [14, 6, 20], 190);
+                            put(buf, px, py, col, 255);
+                        }
+                    }
+                }
+            }
+        }
+        if ch == '.' { 3 * scale } else { 6 * scale }
+    }
+
+    /// Stage 1 (Compact) Vice Pascal FPS card: plays the embedded 30-frame Vice City
+    /// palm sunset GIF behind bold Respondent-style FPS/ms readouts and signature.
+    fn paint_compact_pill(fps: &str, gen_fps: Option<&str>, ms: &str, anim_t: f32) -> (u32, u32, Vec<[u8; 4]>) {
+        const GIF_W: u32 = 232;
+        const GIF_H: u32 = 58;
+        const GIF_FRAMES: usize = 30;
+        const FRAME_BYTES: usize = (GIF_W * GIF_H * 3) as usize;
+        static VICE_GIF: &[u8] = include_bytes!("vice_gif.bin");
+        let frame_idx = ((anim_t * 15.0) as usize) % GIF_FRAMES;
+        let frame = &VICE_GIF[frame_idx * FRAME_BYTES..(frame_idx + 1) * FRAME_BYTES];
+        let text_w = |s: &str| -> u32 { s.chars().map(|c| if c == ' ' { 8 } else { 11 }).sum() };
+        let (w, h) = (GIF_W, GIF_H);
+        let mut buf = vec![[0u8; 4]; (w * h) as usize];
+        let r = 10.0f32;
+        let (fw, fh) = (w as f32, h as f32);
+        for py in 0..h {
+            let fy = py as f32 + 0.5;
+            for px in 0..w {
+                let fx = px as f32 + 0.5;
+                let qx = (fx - fw * 0.5).abs() - (fw * 0.5 - r);
+                let qy = (fy - fh * 0.5).abs() - (fh * 0.5 - r);
+                let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                if dist <= 0.5 {
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    let border = (1.0 - (dist + 1.2).abs()).clamp(0.0, 1.0);
+                    let si = ((py * GIF_W + px) * 3) as usize;
+                    let bg = [(f32::from(frame[si]) * 0.72) as u8, (f32::from(frame[si + 1]) * 0.68) as u8, (f32::from(frame[si + 2]) * 0.74) as u8];
+                    let col = if border > 0.1 { [(f32::from(bg[0]) + (255.0 - f32::from(bg[0])) * border * 0.78) as u8, (f32::from(bg[1]) + (62.0 - f32::from(bg[1])) * border * 0.78) as u8, (f32::from(bg[2]) + (150.0 - f32::from(bg[2])) * border * 0.78) as u8] } else { bg };
+                    buf[(py * w + px) as usize] = [col[0], col[1], col[2], (238.0 * cov) as u8];
+                }
+            }
+        }
+        let mut x = 14u32;
+        for ch in fps.chars() { x += draw_respondent_char(&mut buf, w, h, x, 17, ch, 3, [255, 255, 255]); }
+        x += 6;
+        draw_ascii(&mut buf, w, h, x, 26, "FPS", [255, 224, 150]);
+        x += text_w("FPS") + 10;
+        if let Some(g) = gen_fps { draw_ascii(&mut buf, w, h, x, 11, g, GENERATED); draw_ascii(&mut buf, w, h, x + text_w(g) + 4, 11, ms, [110, 238, 255]); } else { draw_ascii(&mut buf, w, h, x, 11, ms, [110, 238, 255]); }
+        let sig_x = w.saturating_sub(text_w("Vice Pascal") + 10);
+        draw_ascii(&mut buf, w, h, sig_x, 33, "Vice Pascal", [255, 190, 225]);
+        (w, h, buf)
+    }
+
     impl Sampler {
+        /// Compact Stage 1 metrics: `(fps, optional_gen_fps, frame_time_ms)`.
+        fn compact_metrics(&self) -> (String, Option<String>, String) {
+            let each = crate::dlssfg::generated_each();
+            let shown = match (self.presents.front(), self.presents.back()) {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
+                    Some(format!("({:.0})", (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64()))
+                }
+                _ => None,
+            };
+            let (mut n, mut sum) = (0u32, 0.0f32);
+            for &ms in self.times.iter().rev() {
+                if sum >= RATE_OVER_MS {
+                    break;
+                }
+                (n, sum) = (n + 1, sum + ms);
+            }
+            if n > 0 {
+                let fps = format!("{:.0}", n as f32 * 1000.0 / sum);
+                let ms = format!("{:.1} ms", sum / n as f32);
+                (fps, shown, ms)
+            } else {
+                ("-".into(), None, "- ms".into())
+            }
+        }
+
         fn panel(&self) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain

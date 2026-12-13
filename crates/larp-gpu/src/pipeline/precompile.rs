@@ -53,6 +53,10 @@ pub fn pipelines(jobs: usize) -> Result<Done, String> {
     drop(stored);
     drop(bytes);
 
+    let total = todo.len();
+    let todo: Vec<std::sync::Mutex<Option<Arc<Pending>>>> =
+        todo.into_iter().map(|p| std::sync::Mutex::new(Some(p))).collect();
+
     let [made0, loaded0, passed0] = counts();
     let next = AtomicUsize::new(0);
     let finished = AtomicBool::new(false);
@@ -60,7 +64,7 @@ pub fn pipelines(jobs: usize) -> Result<Done, String> {
 
     std::thread::scope(|s| {
         s.spawn(|| {
-            bar("pipelines", todo.len(), || next.load(Relaxed).min(todo.len()), &finished, || {
+            bar("pipelines", total, || next.load(Relaxed).min(total), &finished, || {
                 let [m, l, p] = counts();
                 format!("  compiled {}, cached {}", m - made0, l - loaded0 + p - passed0)
             });
@@ -68,8 +72,12 @@ pub fn pipelines(jobs: usize) -> Result<Done, String> {
         let workers: Vec<_> = (0..worker_count)
             .map(|_| {
                 s.spawn(|| {
-                    while let Some(p) = todo.get(next.fetch_add(1, Relaxed)) {
-                        p.make();
+                    while let Some(slot) = todo.get(next.fetch_add(1, Relaxed)) {
+                        let p = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        if let Some(p) = p {
+                            p.make_for_precompile();
+                            drop(p);
+                        }
                     }
                 })
             })
@@ -86,7 +94,7 @@ pub fn pipelines(jobs: usize) -> Result<Done, String> {
     println!("{}", super::host::plan_feed_summary());
     let [made, loaded, passed] = counts();
     Ok(Done {
-        pipelines: todo.len(),
+        pipelines: total,
         compiled: made - made0,
         cached: loaded - loaded0 + passed - passed0,
         seconds: began.elapsed().as_secs_f64(),

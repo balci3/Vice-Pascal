@@ -113,11 +113,17 @@ struct Slot {
 /// solid each pixel is over the frame), or none if it does not fit.
 pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)> + Send + Sync>;
 
-/// What a place shows: a panel of text, or a picture painted by its owner.
+/// Paints an animated picture for an output `width` x `height` at monotonic
+/// time `t` (seconds): same return format as [`Painter`].
+pub type AnimatedPainter = std::sync::Arc<dyn Fn(u32, u32, f32) -> Option<(u32, u32, Vec<[u8; 4]>)> + Send + Sync>;
+
+/// What a place shows: a panel of text, a static picture, or a time-driven
+/// animated picture painted by its owner.
 #[derive(Clone)]
 enum Content {
     Panel(Panel),
     Painted(Painter),
+    Animated(AnimatedPainter),
 }
 
 static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
@@ -159,15 +165,27 @@ pub fn show_painted(painter: Painter) {
     put_content(Place::Middle, Content::Painted(painter));
 }
 
+/// Shows in the middle, from the next present on, an animated picture
+/// repainted smoothly over time (0 ms overhead once [`hide`] is called).
+pub fn show_animated(painter: AnimatedPainter) {
+    put_content(Place::Middle, Content::Animated(painter));
+}
+
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
     take_away(Place::Middle);
+    copy::reset_menu_open();
 }
 
 /// Shows `panel` in the top left corner from the next present on, in place
 /// of the one shown there.
 pub(crate) fn show_in_corner(panel: Panel) {
     put(Place::Corner, panel);
+}
+
+/// Shows an animated picture in the top left corner from the next present on.
+pub(crate) fn show_corner_animated(painter: AnimatedPainter) {
+    put_content(Place::Corner, Content::Animated(painter));
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -243,13 +261,14 @@ impl Look {
     }
 }
 
-// Vice Pascal palette: smoked-charcoal glass, neon pink frame, cyan values
-// (GTA VI Vice City language; see Desktop/vice-pascal-logo.png).
-const BACKGROUND: [u8; 3] = [13, 11, 18];
+// Vice Pascal palette: smoked-charcoal sunset glass, neon pink frame, cyan values.
+const BACKGROUND: [u8; 3] = [15, 10, 24];
+const BACKGROUND_BOT: [u8; 3] = [28, 13, 30];
 const BORDER: [u8; 3] = [255, 46, 136];
-const TITLE_BAND: [u8; 3] = [30, 16, 34];
-const SELECTED_BAND: [u8; 3] = [70, 22, 58];
-const RULE: [u8; 3] = [80, 40, 70];
+const ACCENT_ORANGE: [u8; 3] = [255, 122, 69];
+const TITLE_BAND: [u8; 3] = [32, 15, 38];
+const SELECTED_BAND: [u8; 3] = [74, 22, 62];
+const RULE: [u8; 3] = [84, 38, 76];
 const MARK: [u8; 3] = [34, 211, 238];
 
 fn tone(tone: Tone) -> [u8; 3] {
@@ -320,6 +339,34 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     let (width, height) = (px(w).max(1), px(h).max(1));
     let one = px(1).max(1);
     let mut pixels = vec![BACKGROUND; (width * height) as usize];
+    // Subtle Vice Pascal twilight-to-dusk vertical gradient.
+    let denom = (height.max(2) - 1) as f32;
+    for y in 0..height {
+        let t = y as f32 / denom;
+        let bg = [
+            (f32::from(BACKGROUND[0]) + (f32::from(BACKGROUND_BOT[0]) - f32::from(BACKGROUND[0])) * t).round() as u8,
+            (f32::from(BACKGROUND[1]) + (f32::from(BACKGROUND_BOT[1]) - f32::from(BACKGROUND[1])) * t).round() as u8,
+            (f32::from(BACKGROUND[2]) + (f32::from(BACKGROUND_BOT[2]) - f32::from(BACKGROUND[2])) * t).round() as u8,
+        ];
+        let row = (y * width) as usize;
+        pixels[row..row + width as usize].fill(bg);
+    }
+    if !look.border {
+        // Sleek 2px Vice Pascal neon-pink-to-sunset-orange top accent bar on corner/toast panels.
+        let bar_h = (one * 2).min(height);
+        let wf = (width.max(2) - 1) as f32;
+        for x in 0..width {
+            let t = x as f32 / wf;
+            let c = [
+                (f32::from(BORDER[0]) + (f32::from(ACCENT_ORANGE[0]) - f32::from(BORDER[0])) * t).round() as u8,
+                (f32::from(BORDER[1]) + (f32::from(ACCENT_ORANGE[1]) - f32::from(BORDER[1])) * t).round() as u8,
+                (f32::from(BORDER[2]) + (f32::from(ACCENT_ORANGE[2]) - f32::from(BORDER[2])) * t).round() as u8,
+            ];
+            for y in 0..bar_h {
+                pixels[(y * width + x) as usize] = c;
+            }
+        }
+    }
     let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3]| {
         let (x0, x1) = (x0.min(width), x1.min(width));
         for y in y0..y1.min(height) {
@@ -560,19 +607,21 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
 
 /// The panel to draw at `place`: its number, its picture and the look it
 /// was drawn with (`look_of` gives it, or none if the panel does not fit),
-/// unless it is the one numbered `drawn`. Drawn outside the place's lock,
-/// which [`show`] takes.
+/// unless it is the one numbered `drawn` (or `anim_t` is `Some` for an
+/// animated painter). Drawn outside the place's lock, which [`show`] takes.
 fn picture(
     place: Place,
     drawn: u64,
+    anim_t: Option<f32>,
     output: (u32, u32),
     squeeze_by: (f32, f32),
     draw: impl FnOnce(&Panel) -> Option<(Picture, u32)>,
-) -> Option<(u64, Picture, u32)> {
+) -> Option<(u64, Picture, u32, bool)> {
     let (number, panel) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
         let (number, panel) = panel.as_ref()?;
-        if *number == drawn {
+        let is_anim = matches!(panel, Content::Animated(_));
+        if *number == drawn && !(is_anim && anim_t.is_some()) {
             return None;
         }
         (*number, panel.clone())
@@ -580,7 +629,7 @@ fn picture(
     match panel {
         Content::Panel(panel) => {
             let (picture, inset) = draw(&panel)?;
-            Some((number, picture, inset))
+            Some((number, picture, inset, false))
         }
         Content::Painted(paint) => {
             let (width, height, pixels) = paint(output.0, output.1)?;
@@ -589,7 +638,17 @@ fn picture(
             }
             let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
             let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0, false))
+        }
+        Content::Animated(paint) => {
+            let t = anim_t.unwrap_or(0.0);
+            let (width, height, pixels) = paint(output.0, output.1, t)?;
+            if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
+                return None;
+            }
+            let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
+            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0, true))
         }
     }
 }
@@ -687,8 +746,8 @@ mod blend {
     use crate::host::{Host, transition};
 
     const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
-cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; };
+#define RS "RootConstants(num32BitConstants=9, b0), SRV(t0)"
+cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; float alpha_mul; };
 ByteAddressBuffer picture : register(t0);
 static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
 static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
@@ -708,6 +767,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     uint2 p = uint2(clamp(int2(at.xy) - int2(left, top), int2(0, 0), int2(wide, high) - 1));
     uint word = picture.Load(p.y * pitch + p.x * 4);
     float4 c = float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24) / 255.0;
+    c.a *= alpha_mul;
     if (linear_light != 0) {
         float3 lo = c.rgb / 12.92;
         float3 hi = pow((c.rgb + 0.055) / 1.055, 2.4);
@@ -819,6 +879,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         pitch: u32,
         at: (u32, u32),
         size: (u32, u32),
+        alpha_mul: f32,
     ) -> bool {
         if !takes(format) || at.0 >= width || at.1 >= height {
             return false;
@@ -828,7 +889,17 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         let rtv = host.rtv(0, Some(back), None);
         let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
         let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
-        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
+        let words = [
+            at.0,
+            at.1,
+            pitch,
+            linear,
+            size.0.max(1),
+            size.1.max(1),
+            pq,
+            crate::hdr::paper_white().to_bits(),
+            alpha_mul.clamp(0.0, 1.0).to_bits(),
+        ];
         let rect = RECT {
             left: at.0 as i32,
             top: at.1 as i32,
@@ -862,12 +933,40 @@ float4 shade(float4 at : SV_Position) : SV_Target {
 
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
     use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+
+    /// Minimum interval between animated overlay repaints (~30 Hz) to keep
+    /// swaying palms & UI transitions smooth with minimal CPU overhead.
+    const ANIM_INTERVAL: Duration = Duration::from_millis(33);
+    /// Duration of the F10 menu fade-in + slide-in open transition.
+    const MENU_OPEN_SECS: f32 = 0.22;
+
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static MENU_OPEN_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+    fn now_secs() -> f32 {
+        EPOCH.get_or_init(Instant::now).elapsed().as_secs_f32()
+    }
+
+    pub(super) fn reset_menu_open() {
+        *MENU_OPEN_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Returns `(alpha_mul, slide_y_px)` for the F10 menu open animation.
+    fn menu_open_anim() -> (f32, u32) {
+        let mut guard = MENU_OPEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let start = *guard.get_or_insert_with(Instant::now);
+        let p = (start.elapsed().as_secs_f32() / MENU_OPEN_SECS).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - p).powi(3);
+        let slide = ((1.0 - ease) * 18.0).round() as u32;
+        (ease, slide)
+    }
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -882,6 +981,8 @@ mod copy {
         inset: u32,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
+        /// When an animated painter was last rasterized.
+        last_anim: Option<Instant>,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -952,7 +1053,14 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        let d = drawn.get_or_insert_with(|| Drawn {
+            output,
+            buffer: None,
+            number: 0,
+            inset: 0,
+            blend: false,
+            last_anim: None,
+        });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
@@ -970,7 +1078,18 @@ mod copy {
             };
             Some((squeeze(picture, fx, fy), inset))
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+        let now = Instant::now();
+        let anim_t = if d.last_anim.is_none_or(|t| now.duration_since(t) >= ANIM_INTERVAL) {
+            Some(now_secs())
+        } else {
+            None
+        };
+        if let Some((number, picture, inset, is_anim)) = picture(place, d.number, anim_t, (width, height), (fx, fy), draw) {
+            if is_anim {
+                d.last_anim = Some(now);
+            } else {
+                d.last_anim = None;
+            }
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
                 let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -988,9 +1107,9 @@ mod copy {
                 };
                 d.buffer = Some((resource, footprint));
                 d.number = number;
-                d.inset = 0;
+                d.inset = if place == Place::Middle { 0 } else { Look::corner(corner_scale(height)).px(CORNER_INSET) };
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d);
+                return blended(host, list, back, format, width, height, place, d);
             }
             d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
@@ -1014,7 +1133,7 @@ mod copy {
             d.inset = inset;
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d);
+            return blended(host, list, back, format, width, height, place, d);
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
@@ -1047,7 +1166,8 @@ mod copy {
         Some(buffer.clone())
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
+    /// The painted picture in `d`, blended over `place` of the output.
+    #[allow(clippy::too_many_arguments)]
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1055,6 +1175,7 @@ mod copy {
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
+        place: Place,
         d: &Drawn,
     ) -> Option<ID3D12Resource> {
         let (buffer, footprint) = d.buffer.as_ref()?;
@@ -1062,8 +1183,19 @@ mod copy {
         if f.Width > width || f.Height > height {
             return None;
         }
-        let at = ((width - f.Width) / 2, (height - f.Height) / 2);
-        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
+        let inset = d.inset;
+        let (at, alpha_mul) = match place {
+            Place::Middle => {
+                let (alpha, slide_y) = menu_open_anim();
+                let x = (width - f.Width) / 2;
+                let y = ((height - f.Height) / 2).saturating_add(slide_y).min(height.saturating_sub(1));
+                ((x, y), alpha)
+            }
+            Place::Corner => ((inset, inset), 1.0),
+            Place::Top => (((width - f.Width) / 2, inset), 1.0),
+            Place::BottomRight => ((width.saturating_sub(f.Width + inset), height.saturating_sub(f.Height + inset)), 1.0),
+        };
+        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height), alpha_mul)
             .then(|| buffer.clone())
     }
 }

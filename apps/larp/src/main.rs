@@ -174,10 +174,89 @@ enum Console {
     SeriesS,
 }
 
+/// Startup hardware & memory optimizer: inspects logical CPU count and physical RAM,
+/// raises process priority to AboveNormal and requests 1 ms Windows timer resolution
+/// to reduce background OS scheduling jitter (%1/%0.1 lows). Set `LARP_AUTO_BOOST=0`
+/// to disable.
+#[cfg(windows)]
+fn auto_hardware_boost() {
+    if std::env::var("LARP_AUTO_BOOST")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    {
+        return;
+    }
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn SetPriorityClass(h_process: *mut core::ffi::c_void, dw_priority_class: u32) -> i32;
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn timeBeginPeriod(u_period: u32) -> u32;
+    }
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut mem = MemoryStatusEx {
+        dw_length: core::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: standard Win32 process/memory/timer APIs with valid sized struct.
+    let (priority_ok, timer_ok, mem_ok) = unsafe {
+        let p = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) != 0;
+        let t = timeBeginPeriod(1) == 0;
+        let m = GlobalMemoryStatusEx(&mut mem) != 0;
+        (p, t, m)
+    };
+    let gib = 1024.0 * 1024.0 * 1024.0;
+    if mem_ok {
+        tracing::info!(
+            cpu_threads = logical,
+            total_ram_gib = format_args!("{:.1}", mem.ull_total_phys as f64 / gib),
+            avail_ram_gib = format_args!("{:.1}", mem.ull_avail_phys as f64 / gib),
+            ram_load_pct = mem.dw_memory_load,
+            priority_above_normal = priority_ok,
+            timer_1ms = timer_ok,
+            "auto-hardware optimizer: active (LARP_AUTO_BOOST=0 to disable)"
+        );
+    } else {
+        tracing::info!(
+            cpu_threads = logical,
+            priority_above_normal = priority_ok,
+            timer_1ms = timer_ok,
+            "auto-hardware optimizer: active (LARP_AUTO_BOOST=0 to disable)"
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn auto_hardware_boost() {}
+
 fn main() -> Result<()> {
     agility::choose();
     larp_core::logging::init();
     agility::log_choice();
+    auto_hardware_boost();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();

@@ -279,10 +279,29 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     }
 }
 
+/// Whether automatic FPS Turbo defaults apply on non-RT / mesh-emulating GPUs
+/// for options left at `default` (`LARP_AUTO_TUNE=0` disables it).
+fn auto_gpu_tune_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if let Ok(raw) = std::env::var("LARP_AUTO_TUNE") {
+            let v = raw.trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "0" | "off" | "false" | "no") {
+                return false;
+            }
+            if matches!(v.as_str(), "1" | "on" | "true" | "yes") {
+                return true;
+            }
+        }
+        larp_gpu::emulates_mesh()
+    })
+}
+
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
     use larp_gpu::reflex::{self, Mode};
+    let auto_turbo = auto_gpu_tune_enabled();
     match target {
         Target::Reflex => reflex::set(match value {
             Some(0.0) => Mode::Off,
@@ -290,16 +309,31 @@ fn ours(target: Target, value: Option<f64>) {
             _ => Mode::On,
         }),
         Target::FrameGeneration => {
-            larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
+            // Auto-enable 2x (1 generated frame) on mesh-emulating GPUs when left at default.
+            let count = value.map_or(u32::from(auto_turbo), |v| v as u32);
+            larp_gpu::dlssfg::ask(count);
         }
-        Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
-        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::Upscaler => {
+            // `None` uses DEFAULT (`[DLSS, FSR, DITTO]`), picking FSR automatically on non-DLSS GPUs.
+            larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32));
+        }
+        Target::UpscalerScale => {
+            // Performance scale (0.5) is the default for FSR/DLSS.
+            larp_gpu::dlss::ask_scale(value.unwrap_or(0.5));
+        }
+        Target::Sharpening => {
+            let sharp = value.unwrap_or(if auto_turbo { 0.15 } else { 0.0 });
+            larp_gpu::sharpen::ask(sharp);
+        }
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
-        Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
-        Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::FrameGenerator => {
+            // Auto-pick built-in MVFG (3) on mesh-emulating GPUs when left at default.
+            let fg_gen = value.map(|v| v as u32).or_else(|| auto_turbo.then_some(3));
+            larp_gpu::dlssfg::ask_generator(fg_gen);
+        }
+        Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop_opt(value.map(|v| v as u32)),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Language => {
@@ -476,6 +510,9 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
             if let Some(v) = val {
                 return Some(size_of(v));
             }
+            if auto_gpu_tune_enabled() {
+                return Some((1280, 720));
+            }
         }
     }
     None
@@ -588,14 +625,18 @@ pub fn load(path: PathBuf) {
             format!("; fixed by the environment: {}", fixed.join(", "))
         }
     );
+    let auto_turbo = auto_gpu_tune_enabled();
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         if let Some(value) = o.written() {
             let (width, height) = size_of(value);
             larp_gpu::set_present_size(width, height);
+        } else if auto_turbo {
+            larp_gpu::set_present_size(1280, 720);
         }
         let given = match (&o.env, o.running) {
             (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
             (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
+            (None, None) if auto_turbo => "1280x720 (auto FPS Turbo; LARP_RESOLUTION or F10 overrides)".to_owned(),
             (None, None) => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
@@ -827,19 +868,77 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 /// # Safety
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
+/// Performance-oriented defaults injected into the title's settings block on
+/// non-RT / software mesh-emulating GPUs ONLY when the user left that option at
+/// `default` (never overrides explicit F10 / `settings.ini` / env choices, and
+/// preserves full car/character/weapon texture quality).
+fn auto_engine_default(key: &str) -> Option<f64> {
+    match key {
+        // 720p output paired with FSR Performance + MVFG 2x on mesh-emulating GPUs.
+        "resolution" => Some(size(1280, 720)),
+        // Non-RT GPUs: eliminate RT setup/denoiser/BVH overhead completely.
+        "rt_directional_shadows"
+        | "rt_local_shadows"
+        | "rt_lod_light_shadows"
+        | "rt_dynamic_shadows"
+        | "bvh_quality" => Some(0.0),
+        // Night volumetrics & heavy reflections/SSRO (major GPU ms win on Pascal).
+        "volumetrics_quality"
+        | "volumetrics_lighting_quality"
+        | "volumetrics_raymarch_resolution_unclamped"
+        | "reflection_quality"
+        | "mirror_quality"
+        | "water_reflection_ssr" => Some(0.0),
+        "ssro_sample_count" => Some(1.0),
+        "water_reflection_res_x" => Some(256.0),
+        "water_reflection_res_y" => Some(128.0),
+        // Expensive secondary shadow passes (keeps main car/character shadows intact).
+        "shadow_grass_shadows"
+        | "shadow_particle_shadows"
+        | "shadow_alpha_shadow_quality"
+        | "shadow_alpha_tinted_shadows"
+        | "shadow_long_shadows"
+        | "shadow_soft_shadows"
+        | "directional_screen_space_shadow_quality"
+        | "world_height_shadow_quality" => Some(0.0),
+        // Extra geometry/pixel passes & sub-pixel culling (directly cuts software mesh draws).
+        "tessellation"
+        | "tree_tessellation_enabled"
+        | "water_tessellation_quality"
+        | "pom_quality"
+        | "fur_display_quality"
+        | "alpha_transmission"
+        | "subsurface_scatter_quality" => Some(0.0),
+        "small_cull_threshold" => Some(1.0),
+        "grass_lod" => Some(0.5),
+        "lod_scale" => Some(0.75),
+        "lens_flares_screen_res_div_exponent" => Some(2.0),
+        _ => None,
+    }
+}
+
 pub unsafe fn applying(block: *mut u8) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    let auto_tune = auto_gpu_tune_enabled();
     let mut ours = Vec::new();
+    let mut auto_applied = 0usize;
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
         match o.written() {
-            None => o.title = Some(was),
+            None => {
+                o.title = Some(was);
+                if auto_tune && let Some(v) = auto_engine_default(o.def.key) {
+                    // SAFETY: `block` is writable and `o.def.target` is a valid block field.
+                    unsafe { put(block, o.def.target, v) };
+                    auto_applied += 1;
+                }
+            }
             Some(v) => {
                 if first {
                     o.title = Some(was);
@@ -863,6 +962,11 @@ pub unsafe fn applying(block: *mut u8) {
         }
     }
     if first {
+        if auto_applied > 0 {
+            println!(
+                "settings       auto FPS Turbo: applied {auto_applied} non-RT/mesh-emul optimizations                  (720p + FSR Performance + MVFG 2x; LARP_AUTO_TUNE=0 to disable)"
+            );
+        }
         println!(
             "settings       the title's first settings apply: {}",
             if ours.is_empty() {

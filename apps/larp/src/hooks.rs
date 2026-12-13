@@ -1939,7 +1939,7 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    let x = d2 * scale;
+    let base_x = d2 * scale;
     // With none the title reads nothing (the pointer need not be one).
     let i = if n == 0 {
         0
@@ -1947,7 +1947,16 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         // SAFETY: the title's `n` thresholds, as the function it replaces
         // reads them.
         let thresholds = unsafe { std::slice::from_raw_parts(thresholds, n as usize) };
-        thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
+        let dist_scale = larp_hle::cardmem::stream_distance_scale();
+        // Preserve crisp close-up detail right around the camera, while pulling
+        // distant mip transitions closer so far textures stay lighter in VRAM
+        // and stream in sharper as the player approaches.
+        if dist_scale > 1.0 && base_x < thresholds[0] * 0.55 {
+            0
+        } else {
+            let x = base_x * dist_scale;
+            thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
+        }
     };
     let band = 3u32.saturating_sub(i as u32);
     band.saturating_sub(larp_hle::cardmem::texture_drop())

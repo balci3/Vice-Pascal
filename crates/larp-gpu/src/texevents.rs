@@ -115,11 +115,23 @@ const BOUND: u64 = 256 << 20;
 fn arena_mib() -> u64 {
     static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MB.get_or_init(|| {
-        std::env::var("LARP_TEXTURE_UPLOAD_MB")
+        if let Some(v) = std::env::var("LARP_TEXTURE_UPLOAD_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(|v| v.clamp(8, 512))
-            .unwrap_or(32)
+        {
+            return v.clamp(8, 512);
+        }
+        // Auto-size system-RAM upload arena based on available physical RAM
+        // (costs 0 VRAM and eliminates upload-buffer recreations during streaming).
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let mb = match crate::host::available_physical_ram() {
+            Some(avail) if avail >= 12 * GIB => 192,
+            Some(avail) if avail >= 8 * GIB => 128,
+            Some(avail) if avail >= 4 * GIB => 64,
+            _ => 32,
+        };
+        tracing::info!(arena_mb = mb, "texture events: auto-sized upload arena (LARP_TEXTURE_UPLOAD_MB)");
+        mb
     })
 }
 
@@ -974,28 +986,70 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Hands `late` to the parallel texture detile worker pool (2..4 threads),
+/// started at the first event. Keeps heavy streaming off the submission thread
+/// so drains rarely block on synchronous CPU detiling.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+    struct Pool {
+        queue: Mutex<std::collections::VecDeque<Arc<Late>>>,
+        wake: std::sync::Condvar,
+    }
+    static POOL: OnceLock<Option<Arc<Pool>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = std::env::var("LARP_TEXTURE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or_else(
+                || {
+                    if logical >= 24 {
+                        6
+                    } else if logical >= 16 {
+                        4
+                    } else {
+                        (logical / 4).clamp(2, 4)
+                    }
+                },
+                |n| n.clamp(1, 8),
+            );
+        let pool = Arc::new(Pool {
+            queue: Mutex::new(std::collections::VecDeque::new()),
+            wake: std::sync::Condvar::new(),
+        });
+        let mut started = 0usize;
+        for i in 0..workers {
+            let p = Arc::clone(&pool);
+            let work = move || {
+                crate::host::frame_thread();
+                loop {
+                    let late = {
+                        let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(item) = q.pop_front() {
+                                break item;
+                            }
+                            q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    read_late(&late, false);
+                }
+            };
+            match std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work) {
+                Ok(_) => started += 1,
+                Err(e) => tracing::warn!("texture events: detile worker {i} failed to start: {e}"),
             }
         }
+        if started == 0 {
+            tracing::warn!("texture events: no texture worker threads started, drains will detile synchronously");
+            return None;
+        }
+        tracing::info!(workers = started, "texture events: parallel detile worker pool started");
+        Some(pool)
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if let Some(pool) = pool {
+        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(Arc::clone(late));
+        pool.wake.notify_one();
     }
 }
 

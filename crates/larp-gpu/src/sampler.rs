@@ -3,7 +3,20 @@
 //! fields. (Immediate samplers in shader code come decoded with the
 //! translation.)
 
+use std::sync::OnceLock;
 use windows::Win32::Graphics::Direct3D12::*;
+
+/// Minimum anisotropic filtering level for world surface samplers (`LARP_ANISO_MIN`,
+/// default 8; `0` or `1` keeps the title's raw sampler settings).
+fn aniso_floor() -> u32 {
+    static FLOOR: OnceLock<u32> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("LARP_ANISO_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(8, |v| v.min(16))
+    })
+}
 
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -29,7 +42,6 @@ struct Fields {
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let aniso = self.mag >= 2 || self.min >= 2;
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;
@@ -42,10 +54,24 @@ impl Fields {
             2 => 3,
             _ => u32::from(compares),
         };
+        let aniso = self.mag >= 2 || self.min >= 2;
         let filter = if aniso {
             0x55
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
+        };
+        let floor = aniso_floor();
+        // Only lift anisotropy on samplers the title already declared anisotropic
+        // (never convert trilinear noise/dither/volumetric/LUT samplers to anisotropic).
+        let max_aniso = if aniso {
+            let base = self.anisotropy.clamp(1, 16);
+            if !compares && self.mode == 0 && floor > 1 {
+                base.max(floor).clamp(1, 16)
+            } else {
+                base
+            }
+        } else {
+            1
         };
         D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
@@ -53,11 +79,7 @@ impl Fields {
             AddressV: D3D12_TEXTURE_ADDRESS_MODE(self.address[1] as i32),
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
             MipLODBias: self.bias,
-            MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
-            } else {
-                1
-            },
+            MaxAnisotropy: max_aniso,
             ComparisonFunc: D3D12_COMPARISON_FUNC(self.compare.max(1) as i32),
             BorderColor: self.border,
             MinLOD: self.min_lod,

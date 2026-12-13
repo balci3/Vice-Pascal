@@ -841,10 +841,10 @@ pub(super) fn show(s: &State) -> bool {
     }
     let v = view(s);
     // A first painting here, small, tells whether GDI paints at all.
-    if paint(&v, 320, 180).is_none() {
+    if paint(&v, 320, 180, 0.0).is_none() {
         return false;
     }
-    larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
+    larp_gpu::overlay::show_animated(Arc::new(move |w, h, t| paint(&v, w, h, t)));
     true
 }
 
@@ -852,16 +852,36 @@ pub(super) fn show(s: &State) -> bool {
 
 type Rgb = (u8, u8, u8);
 
-const PLUM_TL: Rgb = (0x5A, 0x2E, 0x63);
-const PLUM_BL: Rgb = (0x45, 0x24, 0x56);
-const PLUM_TR: Rgb = (0x92, 0x4D, 0x8A);
-const PLUM_BR: Rgb = (0x5B, 0x25, 0x65);
+// Vice Pascal / Vice City sunset palette: deep twilight-violet sky to warm
+// sunset magenta/orange-gold horizon glow, kept dark enough for crisp text.
+const SUNSET_TL: Rgb = (0x14, 0x0A, 0x24);
+const SUNSET_TR: Rgb = (0x2A, 0x10, 0x3A);
+const SUNSET_BL: Rgb = (0x2C, 0x10, 0x34);
+const SUNSET_BR: Rgb = (0x5E, 0x20, 0x38);
+const SUNSET_GLOW: Rgb = (0xFF, 0x6A, 0x3D);
+const PALM_SILHOUETTE: Rgb = (0x0C, 0x05, 0x16);
 const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
 const IVORY: Rgb = (0xFB, 0xF3, 0xED);
 const LILAC: Rgb = (0xD5, 0xA2, 0xD4);
-const INK: Rgb = (0x24, 0x00, 0x38);
-const PINK: Rgb = (0xFD, 0x74, 0xAF);
+const INK: Rgb = (0x1B, 0x05, 0x2A);
+const PINK: Rgb = (0xFF, 0x2E, 0x88);
+const CYAN: Rgb = (0x22, 0xD3, 0xEE);
 const DIM: Rgb = (0xB8, 0x9C, 0xC0);
+
+/// Smooth UI animation state (lerped selection highlight bar & tab indicator).
+struct AnimState {
+    sel_y: Option<f32>,
+    tab_x: Option<f32>,
+    tab_w: Option<f32>,
+    last_t: f32,
+}
+
+static ANIM: std::sync::Mutex<AnimState> = std::sync::Mutex::new(AnimState {
+    sel_y: None,
+    tab_x: None,
+    tab_w: None,
+    last_t: 0.0,
+});
 
 const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
 const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
@@ -1159,11 +1179,15 @@ impl Canvas {
     }
 
     fn line(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), t: f32, rgb: Rgb) {
+        self.line_alpha((ax, ay), (bx, by), t, rgb, 1.0, true);
+    }
+
+    fn line_alpha(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), t: f32, rgb: Rgb, a: f32, solid: bool) {
         let (dx, dy) = (bx - ax, by - ay);
         let len2 = (dx * dx + dy * dy).max(1e-6);
         let r = t / 2.0;
         let b = (ax.min(bx) - r, ay.min(by) - r, ax.max(bx) + r, ay.max(by) + r);
-        self.shape(b, rgb, 1.0, true, |px, py| {
+        self.shape(b, rgb, a, solid, |px, py| {
             let s = (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0);
             ((px - ax - s * dx).powi(2) + (py - ay - s * dy).powi(2)).sqrt() - r
         });
@@ -1323,29 +1347,114 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
     x
 }
 
-/// The picture of `v` for an output `w` x `h`.
-fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
+/// Procedural animated swaying palm tree silhouette in the Vice City sunset backdrop.
+#[allow(clippy::too_many_arguments)]
+fn draw_palm_tree(
+    c: &mut Canvas,
+    geo: Geo,
+    base_x: f32,
+    base_y: f32,
+    height: f32,
+    lean: f32,
+    scale: f32,
+    anim_t: f32,
+    phase: f32,
+    alpha: f32,
+) {
+    let sway = (anim_t * 1.35 + phase).sin() * 14.0 * scale;
+    let p0 = (base_x, base_y);
+    let p1 = (base_x + lean * 0.42 + sway * 0.35, base_y - height * 0.55);
+    let p2 = (base_x + lean + sway, base_y - height);
+    // Curved tapering trunk (6 segments).
+    let segs = 6;
+    let mut prev = p0;
+    for i in 1..=segs {
+        let u = i as f32 / segs as f32;
+        let inv = 1.0 - u;
+        let qx = inv * inv * p0.0 + 2.0 * inv * u * p1.0 + u * u * p2.0;
+        let qy = inv * inv * p0.1 + 2.0 * inv * u * p1.1 + u * u * p2.1;
+        let thick = geo.s((24.0 * (1.0 - 0.62 * u)) * scale).max(2.0);
+        c.line_alpha(
+            (geo.x(prev.0), geo.y(prev.1)),
+            (geo.x(qx), geo.y(qy)),
+            thick,
+            PALM_SILHOUETTE,
+            alpha,
+            false,
+        );
+        prev = (qx, qy);
+    }
+    // 7 arching palm fronds swaying in the tropical breeze.
+    const FRONDS: [(f32, f32, f32, f32); 7] = [
+        (-165.0, -35.0, -245.0, 55.0),
+        (-135.0, -95.0, -210.0, -30.0),
+        (-70.0, -130.0, -125.0, -90.0),
+        (10.0, -140.0, 45.0, -110.0),
+        (95.0, -118.0, 170.0, -60.0),
+        (145.0, -70.0, 225.0, 15.0),
+        (135.0, -15.0, 195.0, 80.0),
+    ];
+    for (idx, &(mx, my, ex, ey)) in FRONDS.iter().enumerate() {
+        let fs = (anim_t * 1.85 + phase + idx as f32 * 0.55).sin() * 11.0 * scale;
+        let mid = (p2.0 + mx * scale + fs * 0.5, p2.1 + my * scale + fs.abs() * 0.2);
+        let tip = (p2.0 + ex * scale + fs, p2.1 + ey * scale + fs * 0.35);
+        c.line_alpha(
+            (geo.x(p2.0), geo.y(p2.1)),
+            (geo.x(mid.0), geo.y(mid.1)),
+            geo.s(15.0 * scale).max(2.0),
+            PALM_SILHOUETTE,
+            alpha,
+            false,
+        );
+        c.line_alpha(
+            (geo.x(mid.0), geo.y(mid.1)),
+            (geo.x(tip.0), geo.y(tip.1)),
+            geo.s(9.5 * scale).max(1.5),
+            PALM_SILHOUETTE,
+            alpha * 0.92,
+            false,
+        );
+    }
+}
+
+/// The picture of `v` for an output `w` x `h` at monotonic time `anim_t` (seconds).
+fn paint(v: &View, w: u32, h: u32, anim_t: f32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
     }
     let mut c = Canvas::new(w, h, v.chinese)?;
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
-    // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
+    // Vice Pascal / Vice City sunset gradient backdrop: deep twilight-violet at top
+    // to warm sunset magenta/orange-gold glow at the bottom-right horizon, kept dark
+    // enough behind text so readability stays razor-sharp.
     {
         let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8;
         let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
         let px = c.px();
         for y in 0..h as usize {
-            let t = y as f32 / fh;
-            let (l, r) = (mix_rgb(PLUM_TL, PLUM_BL, t), mix_rgb(PLUM_TR, PLUM_BR, t));
+            let ty = y as f32 / fh;
+            let (l, r) = (mix_rgb(SUNSET_TL, SUNSET_BL, ty), mix_rgb(SUNSET_TR, SUNSET_BR, ty));
             for x in 0..w as usize {
-                let col = mix_rgb(l, r, x as f32 / fw);
+                let tx = x as f32 / fw;
+                let mut col = mix_rgb(l, r, tx);
+                // Warm sunset horizon glow near bottom-right behind the palm silhouettes.
+                let dx = (tx - 0.86) * 1.45;
+                let dy = (ty - 0.94) * 2.1;
+                let glow = (1.0 - (dx * dx + dy * dy).sqrt()).max(0.0).powi(2) * 0.32;
+                if glow > 0.002 {
+                    col = mix_rgb(col, SUNSET_GLOW, glow);
+                }
                 let i = (y * w as usize + x) * 4;
                 px[i..i + 4].copy_from_slice(&[col.2, col.1, col.0, alpha]);
             }
         }
     }
+    // Animated swaying palm tree silhouettes behind the menu content.
+    draw_palm_tree(&mut c, geo, 1795.0, 1095.0, 520.0, -75.0, 1.05, anim_t, 0.0, 0.52);
+    draw_palm_tree(&mut c, geo, 1615.0, 1095.0, 360.0, 55.0, 0.78, anim_t, 1.9, 0.40);
+    draw_palm_tree(&mut c, geo, 85.0, 1095.0, 310.0, 48.0, 0.68, anim_t, 3.3, 0.30);
+
     let line_t = geo.s(1.5).max(1.0);
     let tab_font = (TITLE_FACE, geo.px(27.0), 400);
     let heading_font = (HEAD_FACE, geo.px(35.0), 400);
@@ -1353,8 +1462,24 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let help_font = (BODY_FACE, geo.px(25.0), 400);
     let help_strong = (BODY_FACE, geo.px(25.0), 600);
 
-    // The title and the tabs.
-    c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
+    // Special stylized "VICE PASCAL" header with neon pink + cyan glow/shadow offset
+    // and localized settings subtitle beside it.
+    {
+        let brand_font = (TITLE_FACE, geo.px(42.0), 700);
+        let bx = geo.x(33.0);
+        let by = geo.y(42.0);
+        let off = geo.s(2.0).max(1.0);
+        c.text(bx + off, by + off, "VICE", brand_font, (0x8A, 0x10, 0x4E));
+        c.text(bx, by, "VICE", brand_font, PINK);
+        let vice_w = c.width("VICE ", brand_font);
+        c.text(bx + vice_w + off, by + off, "PASCAL", brand_font, (0x0E, 0x62, 0x7A));
+        c.text(bx + vice_w, by, "PASCAL", brand_font, WHITE);
+        let pascal_w = c.width("PASCAL", brand_font);
+        let brand_end = bx + vice_w + pascal_w;
+        c.gradient(bx, geo.y(63.0), brand_end, geo.y(63.0) + geo.s(2.5).max(1.5), PINK, CYAN);
+        let sub_font = (TITLE_FACE, geo.px(24.0), 400);
+        c.text(brand_end + geo.s(18.0), geo.y(45.0), &v.title, sub_font, CYAN);
+    }
     // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
@@ -1432,6 +1557,32 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             }
         }
     }
+    // Smoothly interpolated neon pink-to-cyan underline indicator under the active tab.
+    {
+        let target_x = room0 + starts[v.tab] - shift;
+        let target_w = widths[v.tab];
+        let (cur_x, cur_w) = {
+            let mut st = ANIM.lock().unwrap_or_else(|e| e.into_inner());
+            let dt = (anim_t - st.last_t).clamp(0.0, 0.1);
+            let k = if dt > 0.0 { 1.0 - (-18.0 * dt).exp() } else { 1.0 };
+            let cx = match st.tab_x {
+                Some(prev) => prev + (target_x - prev) * k,
+                None => target_x,
+            };
+            let cw = match st.tab_w {
+                Some(prev) => prev + (target_w - prev) * k,
+                None => target_w,
+            };
+            st.tab_x = Some(cx);
+            st.tab_w = Some(cw);
+            (cx, cw)
+        };
+        let ix0 = cur_x.max(room0);
+        let ix1 = (cur_x + cur_w).min(room1);
+        if ix1 > ix0 + 2.0 {
+            c.gradient(ix0, ty1 + geo.s(2.0), ix1, ty1 + geo.s(5.0), PINK, CYAN);
+        }
+    }
     let right_key = (room0 + row_len.min(room) + geo.s(35.0)).min(room1 + geo.s(35.0));
     for (kname, kx) in [(key_l, geo.x(48.0)), (key_r, right_key)] {
         let kf = (HEAD_FACE, geo.px(19.0), 700);
@@ -1468,6 +1619,28 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let (lx0, lx1): (f32, f32) = (33.0, 970.0);
     let arrow_right = 925.0;
     let yes_no = (t("menu.choice.on"), t("menu.choice.off"));
+    // Smoothly interpolated (lerp/ease) selection highlight bar drawn behind the rows.
+    if let Some(&(py0, _)) = ys.get(v.picked) {
+        let target_y = py0 - scroll;
+        let cur_y = {
+            let mut st = ANIM.lock().unwrap_or_else(|e| e.into_inner());
+            let dt = (anim_t - st.last_t).clamp(0.0, 0.1);
+            st.last_t = anim_t;
+            let k = if dt > 0.0 { 1.0 - (-20.0 * dt).exp() } else { 1.0 };
+            let cy = match st.sel_y {
+                Some(prev) if (target_y - prev).abs() < 420.0 => prev + (target_y - prev) * k,
+                _ => target_y,
+            };
+            st.sel_y = Some(cy);
+            cy
+        };
+        let (hy0, hy1) = (cur_y.max(top), (cur_y + 68.0).min(bottom));
+        if hy1 > hy0 + 4.0 {
+            c.gradient(geo.x(lx0), geo.y(hy0 + 2.0), geo.x(lx1), geo.y(hy1 - 2.0), IVORY, LILAC);
+            // Neon pink left accent bar on the active selection highlight.
+            c.rect(geo.x(lx0), geo.y(hy0 + 2.0), geo.x(lx0 + 5.0), geo.y(hy1 - 2.0), PINK, 1.0, true);
+        }
+    }
     let mut counter = (0, 0);
     for (i, (l, &(y0, y1))) in v.lines.iter().zip(&ys).enumerate() {
         if matches!(l, Line::Row { .. }) {
@@ -1490,10 +1663,8 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             Line::Row { label, value, values, control, dim, pending } => {
                 let picked = i == v.picked;
                 let ink = if picked { INK } else if *dim { DIM } else { WHITE };
-                if picked {
-                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
-                } else {
-                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.18, false);
+                if !picked {
+                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.14, false);
                 }
                 if *pending {
                     c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), PINK);
@@ -1662,12 +1833,12 @@ mod tests {
     #[test]
     fn paints() {
         for ask in [false, true] {
-            let (w, h, px) = paint(&sample(ask), 1280, 720).expect("painted");
+            let (w, h, px) = paint(&sample(ask), 1280, 720, 0.0).expect("painted");
             assert_eq!(px.len(), (w * h) as usize);
             assert!(px.iter().any(|p| p[3] == 255));
         }
         // The background is see-through.
-        let (_, _, px) = paint(&sample(false), 1280, 720).unwrap();
+        let (_, _, px) = paint(&sample(false), 1280, 720, 0.0).unwrap();
         assert!(px.iter().any(|p| p[3] == 204));
     }
 
@@ -1676,7 +1847,7 @@ mod tests {
     #[ignore = "writes a picture; run with LARP_MENU_SHOT"]
     fn look_picture() {
         let Some(path) = std::env::var_os("LARP_MENU_SHOT") else { return };
-        let (w, h, px) = paint(&sample(false), 1920, 1080).unwrap();
+        let (w, h, px) = paint(&sample(false), 1920, 1080, 0.0).unwrap();
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for p in px {
             ppm.extend_from_slice(&p[..3]);

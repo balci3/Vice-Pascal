@@ -21,16 +21,21 @@ use crate::barriers::{
 use crate::host::{Host, HostList, host};
 use crate::hostmem::Pool;
 
-const LOW_VRAM_BUDGET_BYTES: u64 = 10 << 30;
+/// 8 GB cards (~7.2-8.0 GiB DXGI budget) use 80 MiB; 10-11 GB+ cards (~9.0-10.1 GiB)
+/// get the full 160 MiB ring to halve epoch resets and GPU stalls.
+const LOW_VRAM_BUDGET_BYTES: u64 = 8_704 << 20; // 8.5 GiB
 const LOW_VRAM_RING_MB: u64 = 80; // 64 MiB vertex + 16 MiB index
 const HIGH_VRAM_RING_MB: u64 = 160; // 128 MiB vertex + 32 MiB index
 const MIN_RING_MB: u64 = 32;
-const MAX_RING_MB: u64 = 512;
+const MAX_RING_MB: u64 = 1536;
 const ALIGNMENT_BYTES: u64 = 64 * 1024;
 const SLICE_ALIGN_BYTES: u64 = 16;
 const VERTEX_SHARE_NUM: u64 = 4;
 const VERTEX_SHARE_DEN: u64 = 5;
 const SLOTS: u32 = 8192;
+pub(crate) const BANKS: usize = 2;
+const SLOTS_PER_BANK: u32 = SLOTS / (BANKS as u32); // 4096 slots per bank (8192 total)
+const CHUNK_SLOTS: u32 = 512; // matches MESH_BATCH_MAX; 8 chunks per bank
 /// Slots one block of the shared epoch owns under
 /// [`epoch_share_enabled`]: a list's typical batch is tens of draws, so one
 /// block (4 KiB of arguments, 1 KiB of counters) is usually a list's whole
@@ -51,6 +56,8 @@ const DRAW_ARGS_STRIDE_BYTES: u64 = 64;
 /// seeded to one.
 pub(crate) const COMPACT_INDEX_ARGS_OFFSET: u64 = 32;
 const COUNTERS_STRIDE_BYTES: u64 = 16;
+const CHUNK_ARGS_BYTES: u64 = (CHUNK_SLOTS as u64) * DRAW_ARGS_STRIDE_BYTES;
+const CHUNK_COUNTERS_BYTES: u64 = (CHUNK_SLOTS as u64) * COUNTERS_STRIDE_BYTES;
 const INDIRECT_GROUPS_DEFAULT: u32 = 512;
 
 /// Assumed thread-group budget of one record of an indirect mesh dispatch.
@@ -343,8 +350,119 @@ static RING_SAID_BARRIERS: AtomicU64 = AtomicU64::new(0);
 /// draws do not flood the log while a horizon run still shows the trend.
 const RING_REPORT_EVERY: u64 = 65_536;
 
-/// Counts one flushed emulated-mesh batch of `draws` deferred draws.
-pub(crate) fn note_flush(draws: u64) {
+/// `LARP_MESH_EMU_KEEP_SLOTS`: preserve untouched args/counters slots across
+/// vertex/index wraps instead of resetting `slot = 0` and forcing a 40 KiB
+/// `CopyBufferRegion` + 6 barriers on every wrap. Defaults ON; set `0`/`off` to
+/// restore legacy per-wrap chunk resets for A/B testing.
+pub(crate) fn keep_slots_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = !std::env::var("LARP_MESH_EMU_KEEP_SLOTS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+        tracing::info!(
+            on,
+            "mesh-emul ring: keep slots across vertex/index wraps (LARP_MESH_EMU_KEEP_SLOTS)"
+        );
+        on
+    })
+}
+
+/// `LARP_MESH_EMU_DEFER_FIXED`: record graphics-only fixed-function state
+/// changes (viewports, scissors, blend factor, stencil ref, depth bounds) inside
+/// the deferred mesh batch instead of flushing the entire compute->graphics batch
+/// on each change. Defaults ON; set `0`/`off` to restore per-change flushes for A/B.
+pub(crate) fn defer_fixed_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = !std::env::var("LARP_MESH_EMU_DEFER_FIXED")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+        tracing::info!(
+            on,
+            "mesh-emul ring: defer fixed-function state changes in batch (LARP_MESH_EMU_DEFER_FIXED)"
+        );
+        on
+    })
+}
+
+/// `LARP_MESH_EMU_DEFER_PS_STORES`: do not force a compute->graphics batch flush
+/// after every mesh draw whose pixel shader writes a UAV (e.g. streaming feedback).
+/// Legal in D3D12 because graphics replays preserve exact 0..N order and every
+/// title `ResourceBarrier`/copy/clear in `list.rs` already flushes the batch first.
+/// Defaults ON; set `0`/`off` to restore per-draw `ps_stores` flushes for A/B.
+pub(crate) fn defer_ps_stores_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = !std::env::var("LARP_MESH_EMU_DEFER_PS_STORES")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+        tracing::info!(
+            on,
+            "mesh-emul ring: batch pixel-shader UAV store draws until barrier (LARP_MESH_EMU_DEFER_PS_STORES)"
+        );
+        on
+    })
+}
+
+/// Primary reason a deferred emulated-mesh batch was flushed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum FlushReason {
+    Wrap = 0,
+    PsStores = 1,
+    BatchMax = 2,
+    Heaps = 3,
+    Targets = 4,
+    FixedState = 5,
+    NonMeshDraw = 6,
+    Dispatch = 7,
+    ListBoundary = 8,
+}
+
+const FLUSH_REASON_COUNT: usize = 9;
+static FLUSH_REASONS: [AtomicU64; FLUSH_REASON_COUNT] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+static FLUSH_REASONS_SAID: [AtomicU64; FLUSH_REASON_COUNT] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+static ALLOC_DIRECT_COUNT: AtomicU64 = AtomicU64::new(0);
+static ALLOC_INDIRECT_COUNT: AtomicU64 = AtomicU64::new(0);
+static ALLOC_RESERVE_BYTES: AtomicU64 = AtomicU64::new(0);
+static ALLOC_SAID_DIRECT: AtomicU64 = AtomicU64::new(0);
+static ALLOC_SAID_INDIRECT: AtomicU64 = AtomicU64::new(0);
+static ALLOC_SAID_RESERVE: AtomicU64 = AtomicU64::new(0);
+
+/// Records direct vs indirect allocation counts and reserved vertex+index bytes.
+pub(crate) fn note_alloc(indirect: bool, vertex_bytes: u64, index_bytes: u64) {
+    if indirect {
+        ALLOC_INDIRECT_COUNT.fetch_add(1, Ordering::Relaxed);
+    } else {
+        ALLOC_DIRECT_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    ALLOC_RESERVE_BYTES.fetch_add(vertex_bytes.saturating_add(index_bytes), Ordering::Relaxed);
+}
+
+/// Counts one flushed emulated-mesh batch of `draws` deferred draws with its trigger reason.
+pub(crate) fn note_flush(draws: u64, reason: FlushReason) {
+    FLUSH_REASONS[reason as usize].fetch_add(1, Ordering::Relaxed);
     RING_FLUSHES.fetch_add(1, Ordering::Relaxed);
     let total = RING_DRAWS.fetch_add(draws, Ordering::Relaxed) + draws;
     let said = RING_SAID_DRAWS.load(Ordering::Relaxed);
@@ -364,9 +482,6 @@ pub(crate) fn note_flush(draws: u64) {
     let window_draws = total - said;
     let window_flushes = flushes.saturating_sub(said_flushes);
     let window_wraps = wraps.saturating_sub(said_wraps);
-    // The epoch-share windows: the args namespace's epochs (`epochs`), the
-    // targeted block resets (`blockresets`), and what the epoch machinery
-    // copied (`copy_kb`) and recorded (`barriers`), per window.
     let epochs = RING_EPOCHS.load(Ordering::Relaxed);
     let block_resets = RING_BLOCK_RESETS.load(Ordering::Relaxed);
     let copy_bytes = RING_RESET_COPY_BYTES.load(Ordering::Relaxed);
@@ -378,6 +493,18 @@ pub(crate) fn note_flush(draws: u64) {
         / 1024;
     let window_barriers =
         barriers.saturating_sub(RING_SAID_BARRIERS.swap(barriers, Ordering::Relaxed));
+    let mut r = [0u64; FLUSH_REASON_COUNT];
+    for i in 0..FLUSH_REASON_COUNT {
+        let cur = FLUSH_REASONS[i].load(Ordering::Relaxed);
+        r[i] = cur.saturating_sub(FLUSH_REASONS_SAID[i].swap(cur, Ordering::Relaxed));
+    }
+    let cur_dir = ALLOC_DIRECT_COUNT.load(Ordering::Relaxed);
+    let cur_ind = ALLOC_INDIRECT_COUNT.load(Ordering::Relaxed);
+    let cur_res = ALLOC_RESERVE_BYTES.load(Ordering::Relaxed);
+    let w_dir = cur_dir.saturating_sub(ALLOC_SAID_DIRECT.swap(cur_dir, Ordering::Relaxed));
+    let w_ind = cur_ind.saturating_sub(ALLOC_SAID_INDIRECT.swap(cur_ind, Ordering::Relaxed));
+    let w_res = cur_res.saturating_sub(ALLOC_SAID_RESERVE.swap(cur_res, Ordering::Relaxed));
+    let avg_res_kb = w_res.checked_div((w_dir + w_ind).max(1) * 1024).unwrap_or(0);
     let avg = |draws: u64, flushes: u64| {
         if flushes > 0 {
             draws as f64 / flushes as f64
@@ -388,7 +515,9 @@ pub(crate) fn note_flush(draws: u64) {
     tracing::warn!(
         "mesh-emul ring: wraps={} (vertex={} index={} slots={}) flushes={} draws={} \
          (avg {:.1} draws/flush; window {} draws / {} flushes = {:.1}, {} wraps) epochs={} \
-         shared={} (window epochs={} blockresets={} copy_kb={} barriers={}) tight={}",
+         shared={} (window epochs={} blockresets={} copy_kb={} barriers={}) tight={} keep_slots={} \
+         reasons(wrap={} ps={} max={} heap={} rtv={} fixed={} draw={} disp={} list={}) \
+         alloc(dir={} ind={} avg_res_kb={})",
         wraps,
         RING_WRAP_VERTEX.load(Ordering::Relaxed),
         RING_WRAP_INDEX.load(Ordering::Relaxed),
@@ -407,6 +536,19 @@ pub(crate) fn note_flush(draws: u64) {
         window_copy_kb,
         window_barriers,
         tight_reserve_enabled(),
+        keep_slots_enabled(),
+        r[FlushReason::Wrap as usize],
+        r[FlushReason::PsStores as usize],
+        r[FlushReason::BatchMax as usize],
+        r[FlushReason::Heaps as usize],
+        r[FlushReason::Targets as usize],
+        r[FlushReason::FixedState as usize],
+        r[FlushReason::NonMeshDraw as usize],
+        r[FlushReason::Dispatch as usize],
+        r[FlushReason::ListBoundary as usize],
+        w_dir,
+        w_ind,
+        avg_res_kb,
     );
 }
 
@@ -811,6 +953,34 @@ impl MeshEmulBudget {
         }
     }
 
+    /// Splits a total ring budget into one bank of a [`BANKS`]-way ping-pong ring
+    /// (same total VRAM footprint, two independent compute/graphics resource banks).
+    pub(crate) fn per_bank(self) -> Self {
+        let vertex_bytes = (self.vertex_bytes / BANKS as u64)
+            .max(ALIGNMENT_BYTES)
+            .next_multiple_of(ALIGNMENT_BYTES);
+        let index_bytes = (self.index_bytes / BANKS as u64)
+            .max(ALIGNMENT_BYTES)
+            .next_multiple_of(ALIGNMENT_BYTES);
+        let args_bytes =
+            (u64::from(SLOTS_PER_BANK) * DRAW_ARGS_STRIDE_BYTES).next_multiple_of(ALIGNMENT_BYTES);
+        let counters_bytes =
+            (u64::from(SLOTS_PER_BANK) * COUNTERS_STRIDE_BYTES).next_multiple_of(ALIGNMENT_BYTES);
+        let total_bytes = vertex_bytes + index_bytes + args_bytes + counters_bytes;
+        Self {
+            vertex_bytes,
+            index_bytes,
+            args_bytes,
+            counters_bytes,
+            total_bytes,
+        }
+    }
+
+    /// Number of indirect-draw slots that fit inside `args_bytes`.
+    fn slot_capacity(self) -> u32 {
+        ((self.args_bytes / DRAW_ARGS_STRIDE_BYTES).min(u64::from(SLOTS))) as u32
+    }
+
     /// Chooses default ring size for a given GPU VRAM budget (`<= 12 GiB` -> 80 MiB, else 160 MiB).
     pub(crate) fn default_for_budget(budget_bytes: Option<u64>) -> Self {
         let mb = match budget_bytes {
@@ -844,7 +1014,13 @@ pub(crate) struct MeshSlice {
     pub(crate) args_offset: u64,
     pub(crate) max_verts: u32,
     pub(crate) max_indices: u32,
+    /// 512-slot chunk index (`0..8`) inside the bank for on-demand chunk reset.
+    pub(crate) chunk: u8,
     pub(crate) wrapped: bool,
+    /// True only when the bank's `SLOTS_PER_BANK` args/counters slots wrapped back to 0.
+    pub(crate) slots_wrapped: bool,
+    /// Total vertex bytes reserved by this slice (for diagnostics).
+    pub(crate) vertex_bytes_reserved: u64,
     /// The shared epoch's block this slice's slot belongs to
     /// ([`epoch_share_enabled`]; 0 in the per-list path).
     pub(crate) block: u32,
@@ -995,14 +1171,26 @@ impl RingCursor {
         // Under the shared epoch the slot comes from the process-wide block
         // pool, not from this cursor: only the vertex/index partitions can
         // recycle a slice, so the probe reports only their wrap.
+        let max_slots = budget.slot_capacity();
         let wrapped = self.vertex + vertex_bytes > budget.vertex_bytes
             || self.index + index_bytes > budget.index_bytes
-            || (!shared && self.slot >= SLOTS);
+            || (!shared && self.slot >= max_slots);
         (
             (vertex_bytes / u64::from(stride)).min(u64::from(u32::MAX)) as u32,
             (index_bytes / 4).min(u64::from(u32::MAX)) as u32,
             wrapped,
         )
+    }
+
+    pub(crate) fn slot(&self) -> u32 {
+        self.slot
+    }
+
+    /// Resets only vertex and index offsets (keeping untouched slots ready in the bank).
+    pub(crate) fn reset_vi_keep_slot(&mut self, slot: u32) {
+        self.vertex = 0;
+        self.index = 0;
+        self.slot = slot;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1019,6 +1207,36 @@ impl RingCursor {
         stride: u32,
         shared_slot: Option<u32>,
     ) -> MeshSlice {
+        self.alloc_direct_mode(
+            budget,
+            base_vertex,
+            base_index,
+            base_args,
+            base_counters,
+            groups,
+            max_verts_per_group,
+            max_prims_per_group,
+            stride,
+            shared_slot,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_direct_mode(
+        &mut self,
+        budget: MeshEmulBudget,
+        base_vertex: u64,
+        base_index: u64,
+        base_args: u64,
+        base_counters: u64,
+        groups: u32,
+        max_verts_per_group: u32,
+        max_prims_per_group: u32,
+        stride: u32,
+        shared_slot: Option<u32>,
+        keep_slots: bool,
+    ) -> MeshSlice {
         let stride = stride.max(4);
         let (vertex_bytes, index_bytes) = direct_sizes(
             budget,
@@ -1028,13 +1246,17 @@ impl RingCursor {
             stride,
         );
 
-        let wrapped = self.vertex + vertex_bytes > budget.vertex_bytes
-            || self.index + index_bytes > budget.index_bytes
-            || (shared_slot.is_none() && self.slot >= SLOTS);
+        let max_slots = budget.slot_capacity();
+        let vi_wrapped = self.vertex + vertex_bytes > budget.vertex_bytes
+            || self.index + index_bytes > budget.index_bytes;
+        let slots_wrapped = shared_slot.is_none() && self.slot >= max_slots;
+        let wrapped = vi_wrapped || slots_wrapped;
         if wrapped {
             self.vertex = 0;
             self.index = 0;
-            self.slot = 0;
+            if !keep_slots || slots_wrapped {
+                self.slot = 0;
+            }
         }
 
         let v_off = self.vertex;
@@ -1068,7 +1290,10 @@ impl RingCursor {
             args_offset,
             max_verts,
             max_indices,
+            chunk: (slot / CHUNK_SLOTS) as u8,
             wrapped,
+            slots_wrapped: if keep_slots { slots_wrapped } else { wrapped },
+            vertex_bytes_reserved: vertex_bytes,
             block: shared_slot.map_or(0, |slot| slot / SHARE_BLOCK_SLOTS),
             fresh_block: false,
             epoch_wrapped: false,
@@ -1077,19 +1302,55 @@ impl RingCursor {
 
 }
 
-/// Unified sub-allocated device-local ring shared across all emulated mesh dispatches.
-pub(crate) struct MeshEmulRing {
+/// One independent VRAM bank of the ping-pong mesh-emulation ring.
+struct MeshBank {
     vertex_uav: ID3D12Resource,
     index_uav: ID3D12Resource,
     args_uav: ID3D12Resource,
     counters_uav: ID3D12Resource,
-    args_reset_src: ID3D12Resource,
-    counters_reset_src: ID3D12Resource,
     vertex_gpu: u64,
     index_gpu: u64,
     args_gpu: u64,
     counters_gpu: u64,
-    budget: MeshEmulBudget,
+}
+
+impl MeshBank {
+    fn create(h: &Host, budget: MeshEmulBudget) -> Option<Self> {
+        let vertex_uav = h.uav_buffer(Pool::MeshEmul, budget.vertex_bytes)?;
+        let index_uav = h.uav_buffer(Pool::MeshEmul, budget.index_bytes)?;
+        let args_uav = h.uav_buffer(Pool::MeshEmul, budget.args_bytes)?;
+        let counters_uav = h.uav_buffer(Pool::MeshEmul, budget.counters_bytes)?;
+
+        // SAFETY: all four buffers are live device-local D3D12 buffer resources.
+        let (vertex_gpu, index_gpu, args_gpu, counters_gpu) = unsafe {
+            (
+                vertex_uav.GetGPUVirtualAddress(),
+                index_uav.GetGPUVirtualAddress(),
+                args_uav.GetGPUVirtualAddress(),
+                counters_uav.GetGPUVirtualAddress(),
+            )
+        };
+        Some(Self {
+            vertex_uav,
+            index_uav,
+            args_uav,
+            counters_uav,
+            vertex_gpu,
+            index_gpu,
+            args_gpu,
+            counters_gpu,
+        })
+    }
+}
+
+/// Double-buffered (ping-pong) device-local ring shared across all emulated mesh dispatches.
+/// Splitting into 2 disjoint banks lets the GPU execute compute emulation for batch N+1
+/// while rasterizing graphics draws from batch N, with zero extra VRAM overhead.
+pub(crate) struct MeshEmulRing {
+    banks: [MeshBank; BANKS],
+    args_reset_src: ID3D12Resource,
+    counters_reset_src: ID3D12Resource,
+    bank_budget: MeshEmulBudget,
     /// The shared epoch's slot-block pool ([`epoch_share_enabled`]). Unused
     /// (and never taken from) while the gate is off.
     blocks: EpochBlocks,
@@ -1101,7 +1362,7 @@ unsafe impl Send for MeshEmulRing {}
 unsafe impl Sync for MeshEmulRing {}
 
 impl MeshEmulRing {
-    /// Returns the shared unified ring, initializing it lazily only when mesh emulation is active.
+    /// Returns the shared ping-pong ring, initializing it lazily only when mesh emulation is active.
     pub(crate) fn ring() -> Option<&'static Self> {
         static RING: OnceLock<Option<MeshEmulRing>> = OnceLock::new();
         RING.get_or_init(|| {
@@ -1109,58 +1370,44 @@ impl MeshEmulRing {
             if !h.emulates_mesh() {
                 return None;
             }
-            let budget = MeshEmulBudget::from_env();
-            let vertex_uav = h.uav_buffer(Pool::MeshEmul, budget.vertex_bytes)?;
-            let index_uav = h.uav_buffer(Pool::MeshEmul, budget.index_bytes)?;
-            let args_uav = h.uav_buffer(Pool::MeshEmul, budget.args_bytes)?;
-            let counters_uav = h.uav_buffer(Pool::MeshEmul, budget.counters_bytes)?;
-            let (args_reset_src, counters_reset_src) = make_reset_templates(h, budget)?;
-
-            // SAFETY: all four buffers are live device-local D3D12 buffer resources.
-            let (vertex_gpu, index_gpu, args_gpu, counters_gpu) = unsafe {
-                (
-                    vertex_uav.GetGPUVirtualAddress(),
-                    index_uav.GetGPUVirtualAddress(),
-                    args_uav.GetGPUVirtualAddress(),
-                    counters_uav.GetGPUVirtualAddress(),
-                )
-            };
+            let total_budget = MeshEmulBudget::from_env();
+            let bank_budget = total_budget.per_bank();
+            let bank0 = MeshBank::create(h, bank_budget)?;
+            let bank1 = MeshBank::create(h, bank_budget)?;
+            let (args_reset_src, counters_reset_src) = make_reset_templates(h)?;
 
             tracing::info!(
-                total_mb = budget.total_bytes >> 20,
-                vertex_mb = budget.vertex_bytes >> 20,
-                index_mb = budget.index_bytes >> 20,
-                slots = SLOTS,
-                "mesh emulation: unified sub-allocated VRAM ring allocated"
+                total_mb = (bank_budget.total_bytes * BANKS as u64) >> 20,
+                banks = BANKS,
+                bank_vertex_mb = bank_budget.vertex_bytes >> 20,
+                bank_index_mb = bank_budget.index_bytes >> 20,
+                slots_per_bank = SLOTS_PER_BANK,
+                chunk_slots = CHUNK_SLOTS,
+                "mesh emulation: double-buffered ping-pong VRAM ring allocated"
             );
             // State the compaction policy once per run (opt-in, NVIDIA-only,
             // legacy replay whenever it is not taken), and the epoch policy.
             let _ = compact_policy();
             let _ = epoch_share_enabled();
             Some(Self {
-                vertex_uav,
-                index_uav,
-                args_uav,
-                counters_uav,
+                banks: [bank0, bank1],
                 args_reset_src,
                 counters_reset_src,
-                vertex_gpu,
-                index_gpu,
-                args_gpu,
-                counters_gpu,
-                budget,
+                bank_budget,
                 blocks: EpochBlocks::default(),
             })
         })
         .as_ref()
     }
 
-    /// Bump-allocates a 16-byte-aligned disjoint slice for a direct mesh dispatch
-    /// using the command list's private [`RingCursor`]. With
+    /// Bump-allocates a 16-byte-aligned disjoint slice inside `bank`
+    /// using the command list's private per-bank [`RingCursor`]. With
     /// [`epoch_share_enabled`], the slice's slot comes from the process-wide
     /// block pool (`share`) instead of the cursor's per-list slot.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn alloc_direct(
         &self,
+        bank: usize,
         cursor: &mut RingCursor,
         share: &mut Option<ShareBlock>,
         groups: u32,
@@ -1171,19 +1418,21 @@ impl MeshEmulRing {
         // A wrap resets the cursor, so the pre-allocation positions are kept to
         // classify its cause. The copy is one 24-byte `RingCursor`; the
         // re-derivation below runs only on a wrap, never on the common path.
+        let b = &self.banks[bank % BANKS];
         let before = *cursor;
         let shared = epoch_share_enabled().then(|| self.next_shared_slot(share));
-        let slice = cursor.alloc_direct(
-            self.budget,
-            self.vertex_gpu,
-            self.index_gpu,
-            self.args_gpu,
-            self.counters_gpu,
+        let slice = cursor.alloc_direct_mode(
+            self.bank_budget,
+            b.vertex_gpu,
+            b.index_gpu,
+            b.args_gpu,
+            b.counters_gpu,
             groups,
             max_verts,
             max_prims,
             stride,
             shared.map(|(slot, ..)| slot),
+            keep_slots_enabled(),
         );
         let mut slice = slice;
         if let Some((_, block, fresh, traversed)) = shared {
@@ -1193,11 +1442,11 @@ impl MeshEmulRing {
         }
         if slice.wrapped {
             let (vertex_bytes, index_bytes) =
-                direct_sizes(self.budget, groups, max_verts, max_prims, stride);
+                direct_sizes(self.bank_budget, groups, max_verts, max_prims, stride);
             note_wrap(
-                before.vertex + vertex_bytes > self.budget.vertex_bytes,
-                before.index + index_bytes > self.budget.index_bytes,
-                !epoch_share_enabled() && before.slot >= SLOTS,
+                before.vertex + vertex_bytes > self.bank_budget.vertex_bytes,
+                before.index + index_bytes > self.bank_budget.index_bytes,
+                !epoch_share_enabled() && before.slot >= self.bank_budget.slot_capacity(),
             );
         }
         slice
@@ -1223,7 +1472,7 @@ impl MeshEmulRing {
         stride: u32,
     ) -> (u32, u32, bool) {
         cursor.peek_direct(
-            self.budget,
+            self.bank_budget,
             groups,
             max_verts,
             max_prims,
@@ -1232,14 +1481,14 @@ impl MeshEmulRing {
         )
     }
 
-    pub(crate) fn args_uav(&self) -> &ID3D12Resource {
-        &self.args_uav
+    pub(crate) fn args_uav(&self, bank: usize) -> &ID3D12Resource {
+        &self.banks[bank % BANKS].args_uav
     }
 
-    /// Bytes of the shared index partition (the per-slice compaction capacity
+    /// Bytes of the bank's index partition (the per-slice compaction capacity
     /// cannot exceed it).
     pub(crate) fn index_capacity_bytes(&self) -> u64 {
-        self.budget.index_bytes
+        self.bank_budget.index_bytes
     }
 
     /// Returns the D3D12 index buffer view covering `slice`'s disjoint index range.
@@ -1268,7 +1517,8 @@ impl MeshEmulRing {
     /// `args_read` says the arguments were last left as indirect input (the
     /// previous batch's replays, or the previous list's) rather than as this
     /// batch's UAV writes, so the barrier names the accesses it really has.
-    pub(crate) fn record_block_reset(&self, list: &HostList, block: u32, args_read: bool) {
+    pub(crate) fn record_block_reset(&self, list: &HostList, bank: usize, block: u32, args_read: bool) {
+        let b = &self.banks[bank % BANKS];
         let args_offset = u64::from(block) * SHARE_BLOCK_ARGS_BYTES;
         let counters_offset = u64::from(block) * SHARE_BLOCK_COUNTERS_BYTES;
         let args_sync = if args_read {
@@ -1285,14 +1535,14 @@ impl MeshEmulRing {
             BarrierBuffer {
                 sync: [args_sync, SYNC_COPY],
                 access: [args_access, ACCESS_COPY_DEST],
-                resource: self.args_uav.as_raw() as usize,
+                resource: b.args_uav.as_raw() as usize,
                 offset: args_offset,
                 size: SHARE_BLOCK_ARGS_BYTES,
             },
             BarrierBuffer {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST],
-                resource: self.counters_uav.as_raw() as usize,
+                resource: b.counters_uav.as_raw() as usize,
                 offset: counters_offset,
                 size: SHARE_BLOCK_COUNTERS_BYTES,
             },
@@ -1304,17 +1554,17 @@ impl MeshEmulRing {
         // sizes are multiples of 4.
         unsafe {
             list.list.CopyBufferRegion(
-                &self.args_uav,
+                &b.args_uav,
                 args_offset,
                 &self.args_reset_src,
-                args_offset,
+                0,
                 SHARE_BLOCK_ARGS_BYTES,
             );
             list.list.CopyBufferRegion(
-                &self.counters_uav,
+                &b.counters_uav,
                 counters_offset,
                 &self.counters_reset_src,
-                counters_offset,
+                0,
                 SHARE_BLOCK_COUNTERS_BYTES,
             );
         }
@@ -1323,14 +1573,14 @@ impl MeshEmulRing {
             BarrierBuffer {
                 sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
                 access: [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
-                resource: self.args_uav.as_raw() as usize,
+                resource: b.args_uav.as_raw() as usize,
                 offset: args_offset,
                 size: SHARE_BLOCK_ARGS_BYTES,
             },
             BarrierBuffer {
                 sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
                 access: [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
-                resource: self.counters_uav.as_raw() as usize,
+                resource: b.counters_uav.as_raw() as usize,
                 offset: counters_offset,
                 size: SHARE_BLOCK_COUNTERS_BYTES,
             },
@@ -1348,19 +1598,20 @@ impl MeshEmulRing {
     /// [`epoch_share_enabled`]: the previous list's batch left both partitions
     /// as graphics reads, and this list's compute writes them. The arguments'
     /// half is the owning block's targeted reset ([`Self::record_block_reset`]).
-    pub(crate) fn barrier_share_head(&self, list: &HostList) {
+    pub(crate) fn barrier_share_head(&self, list: &HostList, bank: usize) {
+        let b = &self.banks[bank % BANKS];
         let barriers = [
             BarrierBuffer {
                 sync: [SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
                 access: [ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
-                resource: self.vertex_uav.as_raw() as usize,
+                resource: b.vertex_uav.as_raw() as usize,
                 offset: 0,
                 size: u64::MAX,
             },
             BarrierBuffer {
                 sync: [SYNC_INDEX_INPUT | SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
                 access: [ACCESS_INDEX_BUFFER | ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
-                resource: self.index_uav.as_raw() as usize,
+                resource: b.index_uav.as_raw() as usize,
                 offset: 0,
                 size: u64::MAX,
             },
@@ -1369,105 +1620,137 @@ impl MeshEmulRing {
         RING_RESET_BARRIERS.fetch_add(2, Ordering::Relaxed);
     }
 
-    /// Bulk-resets all `SLOTS` indirect-draw argument entries (`InstanceCount = 1, IndexCount = 0`)
-    /// and zeroes all `SLOTS` counter entries with two VRAM-to-VRAM copies and enhanced barriers.
-    /// Runs only at list start or when a ring wrap occurs.
-    pub(crate) fn record_epoch_reset(&self, list: &HostList) {
+    /// Resets a single `CHUNK_SLOTS` (512-slot) chunk of `bank` instead of copying
+    /// the entire args/counters buffer on every list start/wrap. When `transition_vi`
+    /// is true, also transitions `bank`'s vertex and index buffers back to compute UAV access.
+    pub(crate) fn record_chunk_reset(
+        &self,
+        list: &HostList,
+        bank: usize,
+        chunk: u8,
+        transition_vi: bool,
+    ) {
+        let b = &self.banks[bank % BANKS];
+        let chunk_idx = u64::from(chunk).min(u64::from(SLOTS_PER_BANK / CHUNK_SLOTS - 1));
+        let args_dst_off = chunk_idx * CHUNK_ARGS_BYTES;
+        let counters_dst_off = chunk_idx * CHUNK_COUNTERS_BYTES;
+
         RING_EPOCHS.fetch_add(1, Ordering::Relaxed);
         RING_RESET_COPY_BYTES
-            .fetch_add(self.budget.args_bytes + self.budget.counters_bytes, Ordering::Relaxed);
-        RING_RESET_BARRIERS.fetch_add(6, Ordering::Relaxed);
+            .fetch_add(CHUNK_ARGS_BYTES + CHUNK_COUNTERS_BYTES, Ordering::Relaxed);
+        RING_RESET_BARRIERS.fetch_add(if transition_vi { 6 } else { 4 }, Ordering::Relaxed);
         let before = [
             BarrierBuffer {
                 sync: [SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING, SYNC_COPY],
                 access: [ACCESS_INDIRECT_ARGUMENT | ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST],
-                resource: self.args_uav.as_raw() as usize,
+                resource: b.args_uav.as_raw() as usize,
                 offset: 0,
                 size: u64::MAX,
             },
             BarrierBuffer {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST],
-                resource: self.counters_uav.as_raw() as usize,
+                resource: b.counters_uav.as_raw() as usize,
                 offset: 0,
                 size: u64::MAX,
             },
         ];
-        crate::barriers::buffers(list, &before, "mesh-emul epoch-before");
+        crate::barriers::buffers(list, &before, "mesh-emul chunk-before");
 
         // SAFETY: `list` is an open graphics command list and all buffers live for the process.
         unsafe {
             list.list.CopyBufferRegion(
-                &self.args_uav,
-                0,
+                &b.args_uav,
+                args_dst_off,
                 &self.args_reset_src,
                 0,
-                self.budget.args_bytes,
+                CHUNK_ARGS_BYTES,
             );
             list.list.CopyBufferRegion(
-                &self.counters_uav,
-                0,
+                &b.counters_uav,
+                counters_dst_off,
                 &self.counters_reset_src,
                 0,
-                self.budget.counters_bytes,
+                CHUNK_COUNTERS_BYTES,
             );
         }
 
-        let after = [
-            BarrierBuffer {
-                sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
-                access: [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
-                resource: self.args_uav.as_raw() as usize,
-                offset: 0,
-                size: u64::MAX,
-            },
-            BarrierBuffer {
-                sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
-                access: [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
-                resource: self.counters_uav.as_raw() as usize,
-                offset: 0,
-                size: u64::MAX,
-            },
-            BarrierBuffer {
-                sync: [SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
-                access: [ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
-                resource: self.vertex_uav.as_raw() as usize,
-                offset: 0,
-                size: u64::MAX,
-            },
-            BarrierBuffer {
-                sync: [SYNC_INDEX_INPUT | SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
-                access: [ACCESS_INDEX_BUFFER | ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
-                resource: self.index_uav.as_raw() as usize,
-                offset: 0,
-                size: u64::MAX,
-            },
-        ];
-        crate::barriers::buffers(list, &after, "mesh-emul epoch-after");
+        if transition_vi {
+            let after = [
+                BarrierBuffer {
+                    sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+                    access: [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
+                    resource: b.args_uav.as_raw() as usize,
+                    offset: 0,
+                    size: u64::MAX,
+                },
+                BarrierBuffer {
+                    sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+                    access: [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
+                    resource: b.counters_uav.as_raw() as usize,
+                    offset: 0,
+                    size: u64::MAX,
+                },
+                BarrierBuffer {
+                    sync: [SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                    access: [ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+                    resource: b.vertex_uav.as_raw() as usize,
+                    offset: 0,
+                    size: u64::MAX,
+                },
+                BarrierBuffer {
+                    sync: [SYNC_INDEX_INPUT | SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                    access: [ACCESS_INDEX_BUFFER | ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+                    resource: b.index_uav.as_raw() as usize,
+                    offset: 0,
+                    size: u64::MAX,
+                },
+            ];
+            crate::barriers::buffers(list, &after, "mesh-emul chunk-after-vi");
+        } else {
+            let after = [
+                BarrierBuffer {
+                    sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+                    access: [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
+                    resource: b.args_uav.as_raw() as usize,
+                    offset: 0,
+                    size: u64::MAX,
+                },
+                BarrierBuffer {
+                    sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+                    access: [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
+                    resource: b.counters_uav.as_raw() as usize,
+                    offset: 0,
+                    size: u64::MAX,
+                },
+            ];
+            crate::barriers::buffers(list, &after, "mesh-emul chunk-after");
+        }
     }
 
     /// Lightweight transition back to compute UAV access when resuming a new batch
-    /// within the same epoch (no copy needed because slices are disjoint).
-    pub(crate) fn barrier_batch_resume(&self, list: &HostList) {
+    /// on `bank` within the same epoch (no copy needed because slices are disjoint).
+    pub(crate) fn barrier_batch_resume(&self, list: &HostList, bank: usize) {
+        let b = &self.banks[bank % BANKS];
         let barriers = [
             BarrierBuffer {
                 sync: [SYNC_EXECUTE_INDIRECT, SYNC_COMPUTE_SHADING],
                 access: [ACCESS_INDIRECT_ARGUMENT, ACCESS_UNORDERED_ACCESS],
-                resource: self.args_uav.as_raw() as usize,
+                resource: b.args_uav.as_raw() as usize,
                 offset: 0,
                 size: u64::MAX,
             },
             BarrierBuffer {
                 sync: [SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
                 access: [ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
-                resource: self.vertex_uav.as_raw() as usize,
+                resource: b.vertex_uav.as_raw() as usize,
                 offset: 0,
                 size: u64::MAX,
             },
             BarrierBuffer {
                 sync: [SYNC_INDEX_INPUT | SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
                 access: [ACCESS_INDEX_BUFFER | ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
-                resource: self.index_uav.as_raw() as usize,
+                resource: b.index_uav.as_raw() as usize,
                 offset: 0,
                 size: u64::MAX,
             },
@@ -1476,27 +1759,28 @@ impl MeshEmulRing {
         RING_RESET_BARRIERS.fetch_add(barriers.len() as u64, Ordering::Relaxed);
     }
 
-    /// Single batch barrier after N compute dispatches, before N indexed indirect draws.
-    pub(crate) fn barrier_batch_after(&self, list: &HostList) {
+    /// Single batch barrier after N compute dispatches on `bank`, before N indirect draws.
+    pub(crate) fn barrier_batch_after(&self, list: &HostList, bank: usize) {
+        let b = &self.banks[bank % BANKS];
         let barriers = [
             BarrierBuffer {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
-                resource: self.args_uav.as_raw() as usize,
+                resource: b.args_uav.as_raw() as usize,
                 offset: 0,
                 size: u64::MAX,
             },
             BarrierBuffer {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_VERTEX_SHADING],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
-                resource: self.vertex_uav.as_raw() as usize,
+                resource: b.vertex_uav.as_raw() as usize,
                 offset: 0,
                 size: u64::MAX,
             },
             BarrierBuffer {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER],
-                resource: self.index_uav.as_raw() as usize,
+                resource: b.index_uav.as_raw() as usize,
                 offset: 0,
                 size: u64::MAX,
             },
@@ -1510,19 +1794,20 @@ impl MeshEmulRing {
     /// its argument words (the non-indexed vertex count the compact shader
     /// reads) are ordered UAV->UAV. The index partition is already UAV (the
     /// semantic compute never writes it).
-    pub(crate) fn barrier_compact_before(&self, list: &HostList) {
+    pub(crate) fn barrier_compact_before(&self, list: &HostList, bank: usize) {
+        let b = &self.banks[bank % BANKS];
         let barriers = [
             BarrierBuffer {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
-                resource: self.vertex_uav.as_raw() as usize,
+                resource: b.vertex_uav.as_raw() as usize,
                 offset: 0,
                 size: u64::MAX,
             },
             BarrierBuffer {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
-                resource: self.args_uav.as_raw() as usize,
+                resource: b.args_uav.as_raw() as usize,
                 offset: 0,
                 size: u64::MAX,
             },
@@ -1535,26 +1820,27 @@ impl MeshEmulRing {
     /// become indirect/index input, and the unpack VS reads the vertex words
     /// the compact shader has finished scanning. The vertex partition was
     /// moved UAV->SRV by [`Self::barrier_compact_before`].
-    pub(crate) fn barrier_compact_after(&self, list: &HostList) {
+    pub(crate) fn barrier_compact_after(&self, list: &HostList, bank: usize) {
+        let b = &self.banks[bank % BANKS];
         let barriers = [
             BarrierBuffer {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
-                resource: self.args_uav.as_raw() as usize,
+                resource: b.args_uav.as_raw() as usize,
                 offset: 0,
                 size: u64::MAX,
             },
             BarrierBuffer {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_VERTEX_SHADING],
                 access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
-                resource: self.vertex_uav.as_raw() as usize,
+                resource: b.vertex_uav.as_raw() as usize,
                 offset: 0,
                 size: u64::MAX,
             },
             BarrierBuffer {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER],
-                resource: self.index_uav.as_raw() as usize,
+                resource: b.index_uav.as_raw() as usize,
                 offset: 0,
                 size: u64::MAX,
             },
@@ -1570,10 +1856,10 @@ impl MeshEmulRing {
 /// (`IndexCount=0, InstanceCount=1`; the count is accumulated on GPU). The
 /// legacy prefix is exactly the bytes it always was (`0,1,0,0`), so with
 /// `LARP_MESH_EMU_COMPACT` unset nothing reads the added words.
-fn seed_args_reset(words: &mut [u32]) {
+fn seed_args_reset(words: &mut [u32], slots: usize) {
     words.fill(0);
     let stride = DRAW_ARGS_STRIDE_BYTES as usize / 4;
-    for slot in 0..SLOTS as usize {
+    for slot in 0..slots {
         let base = slot * stride;
         words[base + 1] = 1;
         // `COMPACT_INDEX_ARGS_OFFSET` is 32 bytes = 8 words; its
@@ -1582,15 +1868,14 @@ fn seed_args_reset(words: &mut [u32]) {
     }
 }
 
-/// Allocates the static `args_reset_src` (`[0, 1, 0, 0, 0, 0, 0, 0]` x `SLOTS`) and
+/// Allocates the static 1-chunk `args_reset_src` (`CHUNK_SLOTS` entries) and
 /// zeroed `counters_reset_src` buffers in device-local VRAM, seeding them once via a
 /// transient upload buffer.
-fn make_reset_templates(
-    h: &Host,
-    budget: MeshEmulBudget,
-) -> Option<(ID3D12Resource, ID3D12Resource)> {
-    let args_upload = create_upload_buffer(h, budget.args_bytes)?;
-    let counters_upload = create_upload_buffer(h, budget.counters_bytes)?;
+fn make_reset_templates(h: &Host) -> Option<(ID3D12Resource, ID3D12Resource)> {
+    let args_bytes = CHUNK_ARGS_BYTES.next_multiple_of(ALIGNMENT_BYTES);
+    let counters_bytes = CHUNK_COUNTERS_BYTES.next_multiple_of(ALIGNMENT_BYTES);
+    let args_upload = create_upload_buffer(h, args_bytes)?;
+    let counters_upload = create_upload_buffer(h, counters_bytes)?;
 
     // SAFETY: both upload buffers are mapped briefly on creation to initialize static template data.
     unsafe {
@@ -1601,9 +1886,9 @@ fn make_reset_templates(
         }
         let words = std::slice::from_raw_parts_mut(
             ptr.cast::<u32>(),
-            (budget.args_bytes / 4) as usize,
+            (args_bytes / 4) as usize,
         );
-        seed_args_reset(words);
+        seed_args_reset(words, CHUNK_SLOTS as usize);
         args_upload.Unmap(0, None);
 
         let mut cptr: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -1611,21 +1896,21 @@ fn make_reset_templates(
             tracing::warn!(error = %e, "mesh emulation: failed to map counters reset template");
             return None;
         }
-        std::ptr::write_bytes(cptr.cast::<u8>(), 0, budget.counters_bytes as usize);
+        std::ptr::write_bytes(cptr.cast::<u8>(), 0, counters_bytes as usize);
         counters_upload.Unmap(0, None);
     }
 
     if let (Some(args_vram), Some(counters_vram)) = (
-        h.uav_buffer(Pool::MeshEmul, budget.args_bytes),
-        h.uav_buffer(Pool::MeshEmul, budget.counters_bytes),
+        h.uav_buffer(Pool::MeshEmul, args_bytes),
+        h.uav_buffer(Pool::MeshEmul, counters_bytes),
     ) && seed_vram_templates(
         h,
         &args_vram,
         &args_upload,
-        budget.args_bytes,
+        args_bytes,
         &counters_vram,
         &counters_upload,
-        budget.counters_bytes,
+        counters_bytes,
     ) {
         return Some((args_vram, counters_vram));
     }
@@ -1782,6 +2067,41 @@ mod tests {
         assert!(after_huge.wrapped);
         assert_eq!(after_huge.vertex_gpu, bv);
         assert_eq!(after_huge.args_offset, 0);
+    }
+
+    #[test]
+    fn keep_slots_preserves_slots_across_vi_wraps_until_bank_slots_exhausted() {
+        let bank = MeshEmulBudget::from_mb(LOW_VRAM_RING_MB).per_bank();
+        let mut cursor = RingCursor::default();
+        let (bv, bi, ba, bc) = (0x1000_0000, 0x2000_0000, 0x3000_0000, 0x4000_0000);
+
+        let s0 = cursor.alloc_direct_mode(bank, bv, bi, ba, bc, 2, 256, 256, 20, None, true);
+        assert!(!s0.wrapped);
+        assert!(!s0.slots_wrapped);
+        assert_eq!(s0.args_offset, 0);
+
+        // Oversized draw wraps vertex/index, but preserves slot 1 when keep_slots=true.
+        let s1 = cursor.alloc_direct_mode(bank, bv, bi, ba, bc, 65_535, 256, 256, 64, None, true);
+        assert!(s1.wrapped);
+        assert!(!s1.slots_wrapped);
+        assert_eq!(s1.vertex_gpu, bv);
+        assert_eq!(s1.args_offset, DRAW_ARGS_STRIDE_BYTES);
+
+        // Next draw also wraps vertex/index, advances to slot 2.
+        let s2 = cursor.alloc_direct_mode(bank, bv, bi, ba, bc, 1, 64, 64, 16, None, true);
+        assert!(s2.wrapped);
+        assert!(!s2.slots_wrapped);
+        assert_eq!(s2.args_offset, 2 * DRAW_ARGS_STRIDE_BYTES);
+
+        // Exhaust all slots in the bank -> slots_wrapped must become true and reset slot to 0.
+        for _ in 3..SLOTS_PER_BANK {
+            let s = cursor.alloc_direct_mode(bank, bv, bi, ba, bc, 1, 1, 1, 4, None, true);
+            assert!(!s.slots_wrapped);
+        }
+        let s_wrap = cursor.alloc_direct_mode(bank, bv, bi, ba, bc, 1, 1, 1, 4, None, true);
+        assert!(s_wrap.wrapped);
+        assert!(s_wrap.slots_wrapped);
+        assert_eq!(s_wrap.args_offset, 0);
     }
 
     #[test]
@@ -2128,7 +2448,7 @@ mod tests {
     #[test]
     fn args_reset_seeds_both_argument_sets_per_slot() {
         let mut words = vec![0u32; SLOTS as usize * (DRAW_ARGS_STRIDE_BYTES as usize / 4)];
-        seed_args_reset(&mut words);
+        seed_args_reset(&mut words, SLOTS as usize);
         let stride = DRAW_ARGS_STRIDE_BYTES as usize / 4;
         // The legacy semantic/indirect arguments: VertexCount=0, InstanceCount=1.
         assert_eq!(words[1], 1);
@@ -2147,5 +2467,26 @@ mod tests {
         // Slot 1 repeats the same layout (strides never overlap).
         assert_eq!(words[stride + 1], 1);
         assert_eq!(words[stride + compact + 1], 1);
+    }
+
+    #[test]
+    fn ping_pong_per_bank_budget_preserves_total_vram_and_chunks() {
+        let total = MeshEmulBudget::default_for_budget(Some(10 << 30));
+        let bank = total.per_bank();
+        assert_eq!(bank.vertex_bytes * BANKS as u64, total.vertex_bytes);
+        assert_eq!(bank.index_bytes * BANKS as u64, total.index_bytes);
+        assert_eq!(bank.slot_capacity(), SLOTS_PER_BANK);
+
+        let mut cursor = RingCursor::default();
+        let (bv, bi, ba, bc) = (0x1000_0000, 0x2000_0000, 0x3000_0000, 0x4000_0000);
+        let first = cursor.alloc_direct(bank, bv, bi, ba, bc, 1, 1, 1, 4, None);
+        assert_eq!(first.chunk, 0);
+        for _ in 1..CHUNK_SLOTS {
+            let s = cursor.alloc_direct(bank, bv, bi, ba, bc, 1, 1, 1, 4, None);
+            assert_eq!(s.chunk, 0);
+        }
+        let next_chunk = cursor.alloc_direct(bank, bv, bi, ba, bc, 1, 1, 1, 4, None);
+        assert_eq!(next_chunk.chunk, 1);
+        assert!(!next_chunk.wrapped);
     }
 }

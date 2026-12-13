@@ -330,6 +330,7 @@ pub fn title_thread() {
     #[cfg(target_arch = "x86_64")]
     if flush_denormals() {
         // SAFETY: MXCSR is a thread-local x86_64 SSE control register; setting FTZ|DAZ is always valid.
+        #[allow(deprecated)]
         unsafe {
             let mxcsr = std::arch::x86_64::_mm_getcsr();
             std::arch::x86_64::_mm_setcsr(mxcsr | FTZ_DAZ);

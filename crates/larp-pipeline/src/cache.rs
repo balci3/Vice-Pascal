@@ -70,10 +70,15 @@ impl Cache {
         let written = file.write_all(&output);
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
-        if published.is_err() {
+        if let Err(err) = published {
             let _ = std::fs::remove_file(&tmp);
+            // On Windows, concurrent workers translating the same shader can
+            // race on `rename`: if the destination file already landed, reuse it.
+            if path.is_file() {
+                return Ok(path);
+            }
+            return Err(err.into());
         }
-        published?;
         Ok(path)
     }
 }

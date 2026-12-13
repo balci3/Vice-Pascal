@@ -8,6 +8,7 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_shader::{ResourceType, RootType, UsedResource};
@@ -491,21 +492,27 @@ pub(crate) struct State {
     mesh_emul_bind: Option<MeshEmulBind>,
     /// Deferred graphics draws for batched emulated mesh shaders (`flush_mesh_batch`).
     mesh_batch: Vec<DeferredMeshDraw>,
+    /// Reusable flat argument arena shared by `mesh_batch` (zero per-draw `Vec` allocs).
+    mesh_batch_args: Vec<DeferredArg>,
+    /// Deferred graphics-only fixed-function state changes recorded at exact draw indices.
+    mesh_batch_fixed: Vec<(u16, DeferredFixedOp)>,
     /// The batch's emulation-output memo, by the 128-bit key of the compute
     /// bind ([`State::mesh_memo_key`]); cleared with the batch.
     mesh_memo: std::collections::HashMap<(u64, u64), MeshEmulMemo>,
-    /// Per-list bump allocator cursor inside [`crate::mesh_emul::MeshEmulRing`].
-    mesh_cursor: crate::mesh_emul::RingCursor,
+    /// Active ping-pong bank (`0` or `1`) inside [`crate::mesh_emul::MeshEmulRing`].
+    mesh_bank: u8,
+    /// Per-bank bump allocator cursors inside [`crate::mesh_emul::MeshEmulRing`].
+    mesh_cursors: [crate::mesh_emul::RingCursor; crate::mesh_emul::BANKS],
     /// The shared epoch's block this recording owns
     /// (`LARP_MESH_EMU_EPOCH_SHARE`): the block whose targeted reset it
     /// records, and how many of its slots it has taken. `None` for a list that
     /// has not drawn yet (its first draw takes a block and records the reset).
     mesh_share: Option<crate::mesh_emul::ShareBlock>,
-    /// True once `MeshEmulRing::record_epoch_reset` has initialized the ring on the current host list.
-    mesh_epoch_ready: bool,
-    /// True after `flush_mesh_batch` transitions the ring to graphics read states,
-    /// so the next same-epoch batch emits a lightweight resume barrier before CS writes.
-    mesh_ring_needs_uav_barrier: bool,
+    /// Bitmask of 512-slot chunks already reset in the current epoch for each bank.
+    mesh_bank_chunks_ready: [u8; crate::mesh_emul::BANKS],
+    /// True after `flush_mesh_batch` transitions a bank to graphics read states,
+    /// so the next compute batch on that bank emits a UAV resume barrier.
+    mesh_bank_needs_resume: [bool; crate::mesh_emul::BANKS],
     /// Bitmask of fixed-function states (`FIXED_*`) currently mirrored on the host list,
     /// used to skip redundant `RSSetViewports`/`RSSetScissorRects`/etc. calls without breaking batches.
     fixed_valid: u8,
@@ -654,15 +661,61 @@ const FIXED_BLEND: u8 = 1 << 3;
 const FIXED_STENCIL: u8 = 1 << 4;
 const FIXED_DEPTH_BOUNDS: u8 = 1 << 5;
 
+/// Inline small buffer for deferred root constants (avoids per-draw heap allocs
+/// for typical 4-16 dword pixel shader user-data blocks).
+enum SmallWords {
+    Inline { len: u8, data: [u32; 16] },
+    Heap(Box<[u32]>),
+}
+
+impl SmallWords {
+    fn from_slice(values: &[u32]) -> Self {
+        if values.len() <= 16 {
+            let mut data = [0u32; 16];
+            data[..values.len()].copy_from_slice(values);
+            Self::Inline { len: values.len() as u8, data }
+        } else {
+            Self::Heap(values.to_vec().into_boxed_slice())
+        }
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { len, data } => &data[..usize::from(*len)],
+            Self::Heap(b) => b,
+        }
+    }
+}
+
 enum DeferredArg {
     View { param: u32, kind: Arg, value: u64 },
-    Constants { param: u32, words: Vec<u32> },
+    Constants { param: u32, words: SmallWords },
+}
+
+enum DeferredFixedOp {
+    Viewports(Vec<D3D12_VIEWPORT>),
+    Scissors(Vec<RECT>),
+    Blend(Option<[f32; 4]>),
+    Stencil(u32),
+    DepthBounds([f32; 2]),
+}
+
+fn apply_deferred_fixed(list: &HostList, op: &DeferredFixedOp) {
+    match op {
+        DeferredFixedOp::Viewports(v) => crate::draw::viewports(list, v),
+        DeferredFixedOp::Scissors(r) => crate::draw::scissors(list, r),
+        DeferredFixedOp::Blend(b) => crate::draw::blend_factor(list, b.as_ref()),
+        DeferredFixedOp::Stencil(s) => crate::draw::stencil_ref(list, *s),
+        DeferredFixedOp::DepthBounds([min, max]) => crate::draw::depth_bounds(list, *min, *max),
+    }
 }
 
 struct DeferredMeshDraw {
     pso: ID3D12PipelineState,
     root: ID3D12RootSignature,
-    args: Vec<DeferredArg>,
+    /// Slice range inside `State::mesh_batch_args`.
+    args_start: u32,
+    args_len: u32,
     slice: crate::mesh_emul::MeshSlice,
     card_name: std::borrow::Cow<'static, str>,
     /// The semantic scheme's group-slice size (`MeshEmulPipeline::group_bytes`):
@@ -2286,7 +2339,7 @@ impl Sent {
     /// the parameter.
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         if let Some(cap) = &mut self.capture {
-            cap.push(DeferredArg::Constants { param, words: values.to_vec() });
+            cap.push(DeferredArg::Constants { param, words: SmallWords::from_slice(values) });
             return;
         }
         use crate::tablefill::{N, add};
@@ -2410,11 +2463,14 @@ impl State {
             mesh_compute_uses_graphics_roots,
             mesh_emul_bind,
             mesh_batch,
+            mesh_batch_args,
+            mesh_batch_fixed,
             mesh_memo,
-            mesh_cursor,
+            mesh_bank,
+            mesh_cursors,
             mesh_share,
-            mesh_epoch_ready,
-            mesh_ring_needs_uav_barrier,
+            mesh_bank_chunks_ready,
+            mesh_bank_needs_resume,
             fixed_valid,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
@@ -2480,11 +2536,14 @@ impl State {
         *mesh_compute_uses_graphics_roots = false;
         *mesh_emul_bind = None;
         mesh_batch.clear();
+        mesh_batch_args.clear();
+        mesh_batch_fixed.clear();
         mesh_memo.clear();
-        *mesh_cursor = crate::mesh_emul::RingCursor::default();
+        *mesh_bank = 0;
+        *mesh_cursors = [crate::mesh_emul::RingCursor::default(); crate::mesh_emul::BANKS];
         *mesh_share = None;
-        *mesh_epoch_ready = false;
-        *mesh_ring_needs_uav_barrier = false;
+        *mesh_bank_chunks_ready = [0; crate::mesh_emul::BANKS];
+        *mesh_bank_needs_resume = [false; crate::mesh_emul::BANKS];
         *fixed_valid = 0;
     }
 
@@ -2529,7 +2588,9 @@ impl State {
         if self.fixed_valid & FIXED_TOPOLOGY != 0 && self.topology_set && self.topology == topology {
             return;
         }
-        self.flush_mesh_batch(list);
+        // Emulated mesh draws always bind TRIANGLELIST inside `flush_mesh_batch`
+        // and restore `self.topology` afterwards, so topology changes do not need
+        // to flush a pending emulated mesh batch.
         self.topology = topology;
         self.topology_set = true;
         self.fixed_valid |= FIXED_TOPOLOGY;
@@ -2612,7 +2673,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
-        let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
+        let out = matches!(self.quad_class(&p), Quad::Pixels(0, _))
             && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
         #[cfg(feature = "diagnostics")]
         if out {
@@ -2627,12 +2688,12 @@ impl State {
     /// sample mask leaves out pixels of the quad, with their bits for its
     /// pixel stage; `p` itself otherwise, and while the variant is being made
     /// or when it cannot be (drawn whole, as without the mask).
-    fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
+    fn quad_pipeline(&mut self, p: Arc<HostPipeline>) -> Arc<HostPipeline> {
         #[cfg(feature = "diagnostics")]
         if self.quad_mask.is_some() {
             self.quad_used();
         }
-        let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
+        let Quad::Pixels(pixels, _partial) = self.quad_class(&p) else {
             return p;
         };
         #[cfg(feature = "diagnostics")]
@@ -2769,7 +2830,7 @@ impl State {
         if unchanged {
             return;
         }
-        self.flush_mesh_batch(list);
+        self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::Targets);
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
@@ -2882,15 +2943,23 @@ impl State {
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
-    /// on the host list at once, and kept for [`State::replay`].
+    /// on the host list at once, and kept for [`State::replay`]. When an
+    /// emulated mesh batch is open and `LARP_MESH_EMU_DEFER_FIXED` is enabled,
+    /// record the graphics-only state change at the current draw index instead
+    /// of flushing the entire compute->graphics batch.
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
         if self.fixed_valid & FIXED_VIEWPORTS != 0 && viewports_eq(&self.viewports, viewports) {
             return;
         }
-        self.flush_mesh_batch(list);
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         self.fixed_valid |= FIXED_VIEWPORTS;
+        if !self.mesh_batch.is_empty() && crate::mesh_emul::defer_fixed_enabled() {
+            self.mesh_batch_fixed
+                .push((self.mesh_batch.len() as u16, DeferredFixedOp::Viewports(viewports.to_vec())));
+            return;
+        }
+        self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::FixedState);
         crate::draw::viewports(list, viewports);
     }
 
@@ -2898,10 +2967,15 @@ impl State {
         if self.fixed_valid & FIXED_SCISSORS != 0 && self.scissors == rects {
             return;
         }
-        self.flush_mesh_batch(list);
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         self.fixed_valid |= FIXED_SCISSORS;
+        if !self.mesh_batch.is_empty() && crate::mesh_emul::defer_fixed_enabled() {
+            self.mesh_batch_fixed
+                .push((self.mesh_batch.len() as u16, DeferredFixedOp::Scissors(rects.to_vec())));
+            return;
+        }
+        self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::FixedState);
         crate::draw::scissors(list, rects);
     }
 
@@ -2909,9 +2983,14 @@ impl State {
         if self.fixed_valid & FIXED_BLEND != 0 && blend_eq(self.blend, factor.copied()) {
             return;
         }
-        self.flush_mesh_batch(list);
         self.blend = factor.copied();
         self.fixed_valid |= FIXED_BLEND;
+        if !self.mesh_batch.is_empty() && crate::mesh_emul::defer_fixed_enabled() {
+            self.mesh_batch_fixed
+                .push((self.mesh_batch.len() as u16, DeferredFixedOp::Blend(factor.copied())));
+            return;
+        }
+        self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::FixedState);
         crate::draw::blend_factor(list, factor);
     }
 
@@ -2919,9 +2998,14 @@ impl State {
         if self.fixed_valid & FIXED_STENCIL != 0 && self.stencil == Some(reference) {
             return;
         }
-        self.flush_mesh_batch(list);
         self.stencil = Some(reference);
         self.fixed_valid |= FIXED_STENCIL;
+        if !self.mesh_batch.is_empty() && crate::mesh_emul::defer_fixed_enabled() {
+            self.mesh_batch_fixed
+                .push((self.mesh_batch.len() as u16, DeferredFixedOp::Stencil(reference)));
+            return;
+        }
+        self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::FixedState);
         crate::draw::stencil_ref(list, reference);
     }
 
@@ -2931,9 +3015,14 @@ impl State {
         {
             return;
         }
-        self.flush_mesh_batch(list);
         self.depth_bounds = Some([min, max]);
         self.fixed_valid |= FIXED_DEPTH_BOUNDS;
+        if !self.mesh_batch.is_empty() && crate::mesh_emul::defer_fixed_enabled() {
+            self.mesh_batch_fixed
+                .push((self.mesh_batch.len() as u16, DeferredFixedOp::DepthBounds([min, max])));
+            return;
+        }
+        self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::FixedState);
         crate::draw::depth_bounds(list, min, max);
     }
 
@@ -2960,14 +3049,17 @@ impl State {
             block.copy = None;
         }
         self.mesh_batch.clear();
-        self.mesh_cursor = crate::mesh_emul::RingCursor::default();
+        self.mesh_batch_args.clear();
+        self.mesh_batch_fixed.clear();
+        self.mesh_bank = 0;
+        self.mesh_cursors = [crate::mesh_emul::RingCursor::default(); crate::mesh_emul::BANKS];
         // A new host list is a new recording: its first draw takes a fresh
         // shared block (and records that block's reset) rather than joining
         // the previous host list's block, whose arguments its own draws
         // cannot prove are still zero.
         self.mesh_share = None;
-        self.mesh_epoch_ready = false;
-        self.mesh_ring_needs_uav_barrier = false;
+        self.mesh_bank_chunks_ready = [0; crate::mesh_emul::BANKS];
+        self.mesh_bank_needs_resume = [false; crate::mesh_emul::BANKS];
         self.set_again(list);
     }
 
@@ -3207,7 +3299,7 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
-        if !self.bind(list, p, false) {
+        if !self.bind(list, &p, false) {
             return false;
         }
         if !self.input_buffers(list, p.slots, indexed) {
@@ -3380,15 +3472,29 @@ impl State {
         self.bind_inner(list, p, compute, false)
     }
 
+    /// Appends resolved graphics root arguments into `self.mesh_batch_args` without
+    /// allocating a per-draw `Vec`, returning `(start, len)` on success.
     fn capture_mesh_graphics_bind(
         &mut self,
         list: &HostList,
         p: &HostPipeline,
-    ) -> Option<Vec<DeferredArg>> {
-        self.sent.capture = Some(Vec::new());
+        extra_view: DeferredArg,
+    ) -> Option<(u32, u32)> {
+        let pool = std::mem::take(&mut self.mesh_batch_args);
+        let start = pool.len();
+        self.sent.capture = Some(pool);
         let ok = self.bind_inner(list, p, false, true);
-        let captured = self.sent.capture.take();
-        ok.then_some(captured).flatten()
+        let mut pool = self.sent.capture.take().unwrap_or_default();
+        if ok {
+            pool.push(extra_view);
+            let len = pool.len() - start;
+            self.mesh_batch_args = pool;
+            Some((start as u32, len as u32))
+        } else {
+            pool.truncate(start);
+            self.mesh_batch_args = pool;
+            None
+        }
     }
 
     fn bind_inner(
@@ -4366,7 +4472,7 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
-        self.flush_mesh_batch(list);
+        self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::Dispatch);
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -4410,12 +4516,12 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        if !self.bind(list, p, true) {
+        if !self.bind(list, &p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let [x, y, z] = if threads { groups_of(&p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -4427,7 +4533,7 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        match group_base(p) {
+        match group_base(&p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
@@ -4465,7 +4571,7 @@ impl State {
         let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         let (targets, depth): (&[usize], _) =
             if compute { (&[], None) } else { (&self.targets, Some((self.depth, self.depth_state != DEPTH_READ))) };
-        crate::passrec::before(list, p, what, || self.record_views(p, compute), targets, depth)
+        crate::passrec::before(list, &p, what, || self.record_views(&p, compute), targets, depth)
     }
 
     /// The views the tables of `p`'s stages name, as the title's records
@@ -5231,110 +5337,140 @@ impl State {
         out
     }
 
-    /// Prepares the ring for `slice` on `list`: the args/counters epoch reset
-    /// and the transitions the compute's writes need.
-    ///
-    /// Off `LARP_MESH_EMU_EPOCH_SHARE` this is the per-list path byte for byte
-    /// (`record_epoch_reset` at the first draw and at a wrap). On, the reset is
-    /// the slice's shared block alone
-    /// ([`crate::mesh_emul::MeshEmulRing::record_block_reset`], 4 KiB + 1 KiB
-    /// targeted at the block), recorded inside this list before its own
-    /// compute: every slot a draw writes is zeroed by that draw's own list, so
-    /// no order of submissions can let another list's compute accumulate on
-    /// it. A vertex/index wrap and a block-pool traversal flush the deferred
-    /// batch first, so nothing a replay reads is written between its compute
-    /// and its place in the list.
-    fn prepare_mesh_epoch(
+    /// Allocates a disjoint slice in the active ping-pong bank, flushing and flipping
+    /// banks on wrap, and resets only the needed 512-slot chunk on demand.
+    fn prepare_mesh_slice(
         &mut self,
         list: &HostList,
         ring: &crate::mesh_emul::MeshEmulRing,
-        slice: &crate::mesh_emul::MeshSlice,
-    ) {
-        if !crate::mesh_emul::epoch_share_enabled() {
-            if !self.mesh_epoch_ready || slice.wrapped {
-                self.flush_mesh_batch(list);
-                ring.record_epoch_reset(list);
-                // The slices called back are the memo's: nothing cached in
-                // this epoch outlives it (the flush above clears an empty
-                // batch's memo not at all).
-                self.mesh_memo.clear();
-                self.mesh_epoch_ready = true;
-                self.mesh_ring_needs_uav_barrier = false;
-            } else if self.mesh_ring_needs_uav_barrier {
-                ring.barrier_batch_resume(list);
-                self.mesh_ring_needs_uav_barrier = false;
-            }
-            return;
+        emul: &crate::pipeline::host::MeshEmulPipeline,
+        groups: u32,
+        compact_prims: Option<u32>,
+    ) -> crate::mesh_emul::MeshSlice {
+        if !self.mesh_batch.is_empty() && self.host_heaps != self.heaps {
+            self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::Heaps);
         }
-        // A vertex/index wrap recycles memory the deferred batch still reads, and
-        // a pool traversal can hand back a block this very list still has a
-        // replay in: both flush the batch before anything is written.
-        //
-        // Unreachable while `epoch_share_enabled()` is the lock it is (S37
-        // killed: the shared reset crashed the UMD at this list's first
-        // compute bind). The per-list path above is the one every run takes.
-        if slice.wrapped || slice.epoch_wrapped {
-            self.flush_mesh_batch(list);
-        }
-        let read_state = !self.mesh_epoch_ready
-            || slice.wrapped
-            || self.mesh_ring_needs_uav_barrier;
-        if slice.fresh_block {
-            // The block's slots may be ones an earlier recording wrote (the
-            // pool traversed) or ones this list never used. Its reset is the
-            // only writer, recorded inside this list ahead of this list's
-            // compute, so no submission order can clear a replay's arguments.
-            ring.record_block_reset(list, slice.block, read_state || slice.epoch_wrapped);
-            if slice.epoch_wrapped {
-                // The pool started a traversal: a block a cached slice's slot
-                // lives in can be handed out again. The memo is batch-scoped
-                // (every flush clears it); this keeps the invariant
-                // unconditional.
-                self.mesh_memo.clear();
-            }
-        }
-        // The compute writes both partitions; the previous batch's replays
-        // left them as vertex/index reads. A fresh block's reset already
-        // ordered the arguments' write, so only the partitions move then.
-        if read_state {
-            if slice.fresh_block {
-                ring.barrier_share_head(list);
+        let alloc = |bank: usize,
+                     cursor: &mut crate::mesh_emul::RingCursor,
+                     share: &mut Option<crate::mesh_emul::ShareBlock>| {
+            if emul.group_bytes != 0 {
+                ring.alloc_direct(
+                    bank,
+                    cursor,
+                    share,
+                    groups,
+                    1,
+                    compact_prims.unwrap_or(1),
+                    emul.group_bytes,
+                )
             } else {
-                ring.barrier_batch_resume(list);
+                ring.alloc_direct(
+                    bank,
+                    cursor,
+                    share,
+                    groups,
+                    emul.max_vertices,
+                    emul.max_primitives,
+                    emul.vertex_stride,
+                )
             }
-            self.mesh_ring_needs_uav_barrier = false;
+        };
+        let keep_slots = crate::mesh_emul::keep_slots_enabled();
+        let mut bank = usize::from(self.mesh_bank);
+        let prev_slot = self.mesh_cursors[bank].slot();
+        let mut slice = alloc(bank, &mut self.mesh_cursors[bank], &mut self.mesh_share);
+        if slice.wrapped && !self.mesh_batch.is_empty() {
+            // Flush queued draws on the wrapping bank (which flips `mesh_bank` to the
+            // opposite bank). When `keep_slots` is on and only vertex/index wrapped,
+            // keep untouched args/counters slots ready so we avoid a 40 KiB copy +
+            // 6 barriers on every wrap.
+            self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::Wrap);
+            if keep_slots && !slice.slots_wrapped {
+                self.mesh_cursors[bank].reset_vi_keep_slot(prev_slot);
+            } else {
+                self.mesh_cursors[bank] = crate::mesh_emul::RingCursor::default();
+                self.mesh_bank_chunks_ready[bank] = 0;
+            }
+            bank = usize::from(self.mesh_bank);
+            slice = alloc(bank, &mut self.mesh_cursors[bank], &mut self.mesh_share);
         }
-        self.mesh_epoch_ready = true;
+        if slice.wrapped {
+            if !keep_slots || slice.slots_wrapped {
+                self.mesh_bank_chunks_ready[bank] = 0;
+            }
+            self.mesh_memo.clear();
+        }
+        let chunk_bit = 1u8 << slice.chunk;
+        let need_chunk_reset = (self.mesh_bank_chunks_ready[bank] & chunk_bit) == 0;
+        let need_vi_resume =
+            self.mesh_bank_needs_resume[bank] || self.mesh_bank_chunks_ready[bank] == 0;
+        if need_chunk_reset {
+            ring.record_chunk_reset(list, bank, slice.chunk, need_vi_resume);
+            self.mesh_bank_chunks_ready[bank] |= chunk_bit;
+            self.mesh_bank_needs_resume[bank] = false;
+        } else if self.mesh_bank_needs_resume[bank] {
+            ring.barrier_batch_resume(list, bank);
+            self.mesh_bank_needs_resume[bank] = false;
+        }
+        slice
     }
 
     /// Flushes all deferred emulated mesh graphics draws in exact submission order `0..N`
     /// behind a single `MeshEmulRing::barrier_batch_after`.
     pub(crate) fn flush_mesh_batch(&mut self, list: &HostList) {
+        self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::ListBoundary);
+    }
+
+    pub(crate) fn flush_mesh_batch_reason(
+        &mut self,
+        list: &HostList,
+        reason: crate::mesh_emul::FlushReason,
+    ) {
         if self.mesh_batch.is_empty() {
             return;
         }
         let mut batch = std::mem::take(&mut self.mesh_batch);
-        // The wraps/flushes/draws oracle (`crate::mesh_emul::note_flush`): the
-        // A/B compares the average draws one flush carried, both sides of the
-        // tight-reserve gate reporting through the same binary.
-        crate::mesh_emul::note_flush(batch.len() as u64);
+        let mut batch_args = std::mem::take(&mut self.mesh_batch_args);
+        let mut batch_fixed = std::mem::take(&mut self.mesh_batch_fixed);
+        crate::mesh_emul::note_flush(batch.len() as u64, reason);
         // The memo lives exactly as long as the batch it was built in.
         self.mesh_memo.clear();
         let Some(ring) = crate::mesh_emul::MeshEmulRing::ring() else {
+            for (_, op) in &batch_fixed {
+                apply_deferred_fixed(list, op);
+            }
             batch.clear();
+            batch_args.clear();
+            batch_fixed.clear();
             self.mesh_batch = batch;
+            self.mesh_batch_args = batch_args;
+            self.mesh_batch_fixed = batch_fixed;
             return;
         };
         let Some(draw_sig) = host_signature(1, 20) else {
+            for (_, op) in &batch_fixed {
+                apply_deferred_fixed(list, op);
+            }
             batch.clear();
+            batch_args.clear();
+            batch_fixed.clear();
             self.mesh_batch = batch;
+            self.mesh_batch_args = batch_args;
+            self.mesh_batch_fixed = batch_fixed;
             return;
         };
         // The semantic scheme's non-indexed draw (`D3D12_DRAW_ARGUMENTS`,
         // 16 bytes; the reset template's words 0/1 serve it unchanged).
         let Some(inst_sig) = host_signature(0, 16) else {
+            for (_, op) in &batch_fixed {
+                apply_deferred_fixed(list, op);
+            }
             batch.clear();
+            batch_args.clear();
+            batch_fixed.clear();
             self.mesh_batch = batch;
+            self.mesh_batch_args = batch_args;
+            self.mesh_batch_fixed = batch_fixed;
             return;
         };
         if list.pass_state_left() {
@@ -5375,8 +5511,9 @@ impl State {
                 }
             }
         }
+        let bank = usize::from(self.mesh_bank);
         if use_compact {
-            ring.barrier_compact_before(list);
+            ring.barrier_compact_before(list, bank);
             crate::cardzones::own(list, "mesh emulation compact");
             let pipe = compact_pipe.expect("checked");
             // SAFETY: an open list; the ring's buffers live as long as the
@@ -5407,11 +5544,11 @@ impl State {
                     }
                 }
             }
-            ring.barrier_compact_after(list);
+            ring.barrier_compact_after(list, bank);
         } else {
-            ring.barrier_batch_after(list);
+            ring.barrier_batch_after(list, bank);
         }
-        self.mesh_ring_needs_uav_barrier = true;
+        self.mesh_bank_needs_resume[bank] = true;
         self.targets_used(list);
         #[cfg(feature = "diagnostics")]
         {
@@ -5426,7 +5563,12 @@ impl State {
             unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)) };
         }
         let draws_by_pipeline = crate::cardzones::draws_by_pipeline();
-        for item in &batch {
+        let mut fixed_pos = 0usize;
+        for (draw_idx, item) in batch.iter().enumerate() {
+            while fixed_pos < batch_fixed.len() && usize::from(batch_fixed[fixed_pos].0) <= draw_idx {
+                apply_deferred_fixed(list, &batch_fixed[fixed_pos].1);
+                fixed_pos += 1;
+            }
             if draws_by_pipeline {
                 crate::cardzones::mark(list, item.pso.as_raw() as u64, || item.card_name.clone());
             } else {
@@ -5445,7 +5587,9 @@ impl State {
                 unsafe { list.list.SetPipelineState(&item.pso) };
                 self.host_pipeline = pso_raw;
             }
-            for arg in &item.args {
+            let start = item.args_start as usize;
+            let end = start + item.args_len as usize;
+            for arg in &batch_args[start..end] {
                 // SAFETY: an open list with `item.root` set and live GPU addresses/handles.
                 unsafe {
                     match arg {
@@ -5453,7 +5597,7 @@ impl State {
                             self.sent.set(list, false, *param, *kind, *value);
                         }
                         DeferredArg::Constants { param, words } => {
-                            self.sent.constants(list, false, *param, words);
+                            self.sent.constants(list, false, *param, words.as_slice());
                         }
                     }
                 }
@@ -5468,7 +5612,7 @@ impl State {
                     list.list.ExecuteIndirect(
                         &draw_sig,
                         1,
-                        ring.args_uav(),
+                        ring.args_uav(bank),
                         item.slice.args_offset + crate::mesh_emul::COMPACT_INDEX_ARGS_OFFSET,
                         None,
                         0,
@@ -5477,7 +5621,7 @@ impl State {
                     list.list.ExecuteIndirect(
                         &inst_sig,
                         1,
-                        ring.args_uav(),
+                        ring.args_uav(bank),
                         item.slice.args_offset,
                         None,
                         0,
@@ -5488,13 +5632,17 @@ impl State {
                     list.list.ExecuteIndirect(
                         &draw_sig,
                         1,
-                        ring.args_uav(),
+                        ring.args_uav(bank),
                         item.slice.args_offset,
                         None,
                         0,
                     );
                 }
             }
+        }
+        while fixed_pos < batch_fixed.len() {
+            apply_deferred_fixed(list, &batch_fixed[fixed_pos].1);
+            fixed_pos += 1;
         }
         if self.topology_set && need_topology {
             let host_topo = host_topology(self.topology);
@@ -5506,7 +5654,14 @@ impl State {
         }
         self.input_index = None;
         batch.clear();
+        batch_args.clear();
+        batch_fixed.clear();
         self.mesh_batch = batch;
+        self.mesh_batch_args = batch_args;
+        self.mesh_batch_fixed = batch_fixed;
+        // Ping-pong to the opposite bank so the next compute batch can overlap
+        // on the GPU while these graphics draws finish rasterizing.
+        self.mesh_bank = ((bank + 1) % crate::mesh_emul::BANKS) as u8;
     }
 
     /// The 128-bit key of an emulated mesh compute bind (`LARP_MESH_EMU_MEMO`):
@@ -5580,11 +5735,15 @@ impl State {
         groups: u32,
         indirect: Option<(u64, u64, u64, u64)>,
     ) -> Option<(u64, u64)> {
-        if !crate::mesh_emul::memo_enabled() || emul.group_bytes != 0 || !self.mesh_epoch_ready {
+        let bank = usize::from(self.mesh_bank);
+        if !crate::mesh_emul::memo_enabled()
+            || emul.group_bytes != 0
+            || self.mesh_bank_chunks_ready[bank] == 0
+        {
             return None;
         }
         let (max_verts, max_indices, wrapped) = ring.peek_direct(
-            &self.mesh_cursor,
+            &self.mesh_cursors[bank],
             groups,
             emul.max_vertices,
             emul.max_primitives,
@@ -5607,35 +5766,47 @@ impl State {
         emul: &crate::pipeline::host::MeshEmulPipeline,
         slice: crate::mesh_emul::MeshSlice,
     ) -> bool {
-        let Some(mut args) = self.capture_mesh_graphics_bind(list, p) else {
+        let Some((args_start, args_len)) = self.capture_mesh_graphics_bind(
+            list,
+            p,
+            DeferredArg::View {
+                param: emul.draw_verts_param,
+                kind: Arg::Srv,
+                value: slice.vertex_gpu,
+            },
+        ) else {
             return false;
         };
-        args.push(DeferredArg::View {
-            param: emul.draw_verts_param,
-            kind: Arg::Srv,
-            value: slice.vertex_gpu,
-        });
         list.used_pipeline(&p.name);
         list.keep(&p.pso);
         list.keep(&p.root);
+        let card_name = if crate::cardzones::draws_by_pipeline() {
+            crate::cardzones::pipeline(p)
+        } else {
+            std::borrow::Cow::Borrowed("")
+        };
         self.mesh_batch.push(DeferredMeshDraw {
             pso: p.pso.clone(),
             root: p.root.clone(),
-            args,
+            args_start,
+            args_len,
             slice,
-            card_name: crate::cardzones::pipeline(p),
+            card_name,
             group_bytes: 0,
             compact: false,
             compact_max_primitives: 0,
             compact_total_prims: 0,
         });
         crate::mesh_emul::note_memo(true, 0);
-        let ps_stores = p.stages.iter().any(|s| {
-            let t = s.translated();
-            t.stores || t.stores_images
-        });
-        if ps_stores || self.mesh_batch.len() >= MESH_BATCH_MAX {
-            self.flush_mesh_batch(list);
+        let ps_stores = !crate::mesh_emul::defer_ps_stores_enabled()
+            && p.stages.iter().any(|s| {
+                let t = s.translated();
+                t.stores || t.stores_images
+            });
+        if ps_stores {
+            self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::PsStores);
+        } else if self.mesh_batch.len() >= MESH_BATCH_MAX {
+            self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::BatchMax);
         }
         true
     }
@@ -5759,7 +5930,7 @@ impl State {
             MeshEmulRun::Direct(0) => true,
             MeshEmulRun::Direct(x) => {
                 if !self.mesh_batch.is_empty() && self.host_heaps != self.heaps {
-                    self.flush_mesh_batch(list);
+                    self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::Heaps);
                 }
                 // `LARP_MESH_EMU_MEMO`: a draw of this batch already ran a
                 // bit-identical compute bind into its own slice; that slice is
@@ -5784,29 +5955,18 @@ impl State {
                 } else {
                     None
                 };
-                let slice = if emul.group_bytes != 0 {
-                    ring.alloc_direct(
-                        &mut self.mesh_cursor,
-                        &mut self.mesh_share,
-                        x,
-                        1,
-                        if compact_plan.is_some() {
-                            emul.max_group_primitives
-                        } else {
-                            1
-                        },
-                        emul.group_bytes,
-                    )
-                } else {
-                    ring.alloc_direct(
-                        &mut self.mesh_cursor,
-                        &mut self.mesh_share,
-                        x,
-                        emul.max_vertices,
-                        emul.max_primitives,
-                        emul.vertex_stride,
-                    )
-                };
+                let slice = self.prepare_mesh_slice(
+                    list,
+                    ring,
+                    emul,
+                    x,
+                    compact_plan.map(|_| emul.max_group_primitives),
+                );
+                crate::mesh_emul::note_alloc(
+                    false,
+                    slice.vertex_bytes_reserved,
+                    u64::from(slice.index_bytes),
+                );
                 // Belt and braces: a plan whose worst case the allocator did
                 // not actually grant falls back to the non-indexed replay.
                 let compact_plan = compact_plan.filter(|p| {
@@ -5814,7 +5974,6 @@ impl State {
                         .checked_mul(12)
                         .is_some_and(|need| need <= u64::from(slice.index_bytes))
                 });
-                self.prepare_mesh_epoch(list, ring, &slice);
 
                 self.mesh_compute_uses_graphics_roots = true;
                 self.mesh_emul_bind = Some(MeshEmulBind {
@@ -5844,24 +6003,33 @@ impl State {
                     self.mesh_memo.insert(key, MeshEmulMemo { slice });
                 }
 
-                let Some(mut args) = self.capture_mesh_graphics_bind(list, p) else {
+                let Some((args_start, args_len)) = self.capture_mesh_graphics_bind(
+                    list,
+                    p,
+                    DeferredArg::View {
+                        param: emul.draw_verts_param,
+                        kind: Arg::Srv,
+                        value: slice.vertex_gpu,
+                    },
+                ) else {
                     return false;
                 };
-                args.push(DeferredArg::View {
-                    param: emul.draw_verts_param,
-                    kind: Arg::Srv,
-                    value: slice.vertex_gpu,
-                });
                 list.used_pipeline(&p.name);
                 list.keep(&p.pso);
                 list.keep(&p.root);
 
+                let card_name = if crate::cardzones::draws_by_pipeline() {
+                    crate::cardzones::pipeline(p)
+                } else {
+                    std::borrow::Cow::Borrowed("")
+                };
                 self.mesh_batch.push(DeferredMeshDraw {
                     pso: p.pso.clone(),
                     root: p.root.clone(),
-                    args,
+                    args_start,
+                    args_len,
                     slice,
-                    card_name: crate::cardzones::pipeline(p),
+                    card_name,
                     group_bytes: emul.group_bytes,
                     compact: compact_plan.is_some(),
                     compact_max_primitives: if compact_plan.is_some() {
@@ -5872,18 +6040,21 @@ impl State {
                     compact_total_prims: compact_plan.map_or(0, |p| p.total_prims),
                 });
 
-                let ps_stores = p.stages.iter().any(|s| {
-                    let t = s.translated();
-                    t.stores || t.stores_images
-                });
-                if ps_stores || self.mesh_batch.len() >= MESH_BATCH_MAX {
-                    self.flush_mesh_batch(list);
+                let ps_stores = !crate::mesh_emul::defer_ps_stores_enabled()
+                    && p.stages.iter().any(|s| {
+                        let t = s.translated();
+                        t.stores || t.stores_images
+                    });
+                if ps_stores {
+                    self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::PsStores);
+                } else if self.mesh_batch.len() >= MESH_BATCH_MAX {
+                    self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::BatchMax);
                 }
                 true
             }
             MeshEmulRun::Indirect { sig, max, bounded, at, counter } => {
                 if !self.mesh_batch.is_empty() && self.host_heaps != self.heaps {
-                    self.flush_mesh_batch(list);
+                    self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::Heaps);
                 }
                 // The record group counts live in GPU-side records, so the
                 // slice is sized by an assumed budget per record (the emul
@@ -5916,35 +6087,23 @@ impl State {
                 } else {
                     None
                 };
-                let slice = if emul.group_bytes != 0 {
-                    ring.alloc_direct(
-                        &mut self.mesh_cursor,
-                        &mut self.mesh_share,
-                        groups,
-                        1,
-                        if compact_plan.is_some() {
-                            emul.max_group_primitives
-                        } else {
-                            1
-                        },
-                        emul.group_bytes,
-                    )
-                } else {
-                    ring.alloc_direct(
-                        &mut self.mesh_cursor,
-                        &mut self.mesh_share,
-                        groups,
-                        emul.max_vertices,
-                        emul.max_primitives,
-                        emul.vertex_stride,
-                    )
-                };
+                let slice = self.prepare_mesh_slice(
+                    list,
+                    ring,
+                    emul,
+                    groups,
+                    compact_plan.map(|_| emul.max_group_primitives),
+                );
+                crate::mesh_emul::note_alloc(
+                    true,
+                    slice.vertex_bytes_reserved,
+                    u64::from(slice.index_bytes),
+                );
                 let compact_plan = compact_plan.filter(|p| {
                     p.total_prims
                         .checked_mul(12)
                         .is_some_and(|need| need <= u64::from(slice.index_bytes))
                 });
-                self.prepare_mesh_epoch(list, ring, &slice);
 
                 self.mesh_compute_uses_graphics_roots = true;
                 self.mesh_emul_bind = Some(MeshEmulBind {
@@ -5987,24 +6146,33 @@ impl State {
 
                 // The pass-through draw joins the batch: its slice is disjoint
                 // from the other draws' and its slot was reset with the epoch.
-                let Some(mut args) = self.capture_mesh_graphics_bind(list, p) else {
+                let Some((args_start, args_len)) = self.capture_mesh_graphics_bind(
+                    list,
+                    p,
+                    DeferredArg::View {
+                        param: emul.draw_verts_param,
+                        kind: Arg::Srv,
+                        value: slice.vertex_gpu,
+                    },
+                ) else {
                     return false;
                 };
-                args.push(DeferredArg::View {
-                    param: emul.draw_verts_param,
-                    kind: Arg::Srv,
-                    value: slice.vertex_gpu,
-                });
                 list.used_pipeline(&p.name);
                 list.keep(&p.pso);
                 list.keep(&p.root);
 
+                let card_name = if crate::cardzones::draws_by_pipeline() {
+                    crate::cardzones::pipeline(p)
+                } else {
+                    std::borrow::Cow::Borrowed("")
+                };
                 self.mesh_batch.push(DeferredMeshDraw {
                     pso: p.pso.clone(),
                     root: p.root.clone(),
-                    args,
+                    args_start,
+                    args_len,
                     slice,
-                    card_name: crate::cardzones::pipeline(p),
+                    card_name,
                     group_bytes: emul.group_bytes,
                     compact: compact_plan.is_some(),
                     compact_max_primitives: if compact_plan.is_some() {
@@ -6015,12 +6183,15 @@ impl State {
                     compact_total_prims: compact_plan.map_or(0, |p| p.total_prims),
                 });
 
-                let ps_stores = p.stages.iter().any(|s| {
-                    let t = s.translated();
-                    t.stores || t.stores_images
-                });
-                if ps_stores || self.mesh_batch.len() >= MESH_BATCH_MAX {
-                    self.flush_mesh_batch(list);
+                let ps_stores = !crate::mesh_emul::defer_ps_stores_enabled()
+                    && p.stages.iter().any(|s| {
+                        let t = s.translated();
+                        t.stores || t.stores_images
+                    });
+                if ps_stores {
+                    self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::PsStores);
+                } else if self.mesh_batch.len() >= MESH_BATCH_MAX {
+                    self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::BatchMax);
                 }
                 true
             }
@@ -6065,7 +6236,7 @@ impl State {
             return;
         };
         if !p.compute && p.mesh && p.mesh_emul.is_some() {
-            let variant = self.quad_pipeline(p);
+            let variant = self.quad_pipeline(Arc::clone(&p));
             // The quad mask variant runs the emulation as the base does;
             // one that has not got it (should a variant ever lose it) runs
             // the base's: its draws lose the mask, not the geometry.
@@ -6080,7 +6251,7 @@ impl State {
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh-emul {x}"));
-            let ran = self.run_mesh_emul(list, p, MeshEmulRun::Direct(x));
+            let ran = self.run_mesh_emul(list, &p, MeshEmulRun::Direct(x));
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -6112,7 +6283,7 @@ impl State {
             dropped(self.pipeline);
             return;
         }
-        self.flush_mesh_batch(list);
+        self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::NonMeshDraw);
         let ran = self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
@@ -7458,7 +7629,7 @@ impl State {
         if p.compute || p.mesh {
             return;
         }
-        crate::hudless::before_target_draw(list, target as This, p, triangle);
+        crate::hudless::before_target_draw(list, target as This, &p, triangle);
     }
 
     pub(crate) fn draw(
@@ -7469,7 +7640,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
-        self.flush_mesh_batch(list);
+        self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::NonMeshDraw);
         if self.masked_out() {
             return;
         }
@@ -7771,7 +7942,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
-        self.flush_mesh_batch(list);
+        self.flush_mesh_batch_reason(list, crate::mesh_emul::FlushReason::NonMeshDraw);
         if self.masked_out() {
             return;
         }
@@ -7931,10 +8102,10 @@ impl State {
         // the base does; one that has not got it runs the base's, so no
         // real mesh execution is ever recorded where the host has none (S4).
         let p_exec = if kind == MESH {
-            let variant = self.quad_pipeline(p);
-            if variant.mesh_emul.is_some() { variant } else { p }
+            let variant = self.quad_pipeline(Arc::clone(&p));
+            if variant.mesh_emul.is_some() { variant } else { Arc::clone(&p) }
         } else {
-            p
+            Arc::clone(&p)
         };
         let emul_mesh = kind == MESH && p_exec.mesh_emul.is_some();
         let sig_kind = if emul_mesh { DISPATCH } else { kind };
@@ -7950,7 +8121,12 @@ impl State {
         // anything else flushes the pending batch before the argument clamp
         // below records work of its own.
         if !emul_mesh {
-            self.flush_mesh_batch(list);
+            let reason = if kind == DISPATCH {
+                crate::mesh_emul::FlushReason::Dispatch
+            } else {
+                crate::mesh_emul::FlushReason::NonMeshDraw
+            };
+            self.flush_mesh_batch_reason(list, reason);
         }
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
@@ -7958,7 +8134,7 @@ impl State {
         // in parts if its program's record can pass that
         // (`crate::indirect::bounded` says no), else as the title made it.
         let based = if kind == DISPATCH && max == 1 && count.is_none() {
-            group_base(p)
+            group_base(&p)
         } else {
             None
         };
@@ -7996,7 +8172,7 @@ impl State {
                 return false;
             };
             #[cfg(feature = "diagnostics")]
-            note_based(exempt, parts.is_some().then_some(p));
+            note_based(exempt, parts.is_some().then_some(p.as_ref()));
             // Diagnostics: whether a record executed as made by its count's
             // bound asks more than the host runs.
             #[cfg(feature = "diagnostics")]
@@ -8039,7 +8215,7 @@ impl State {
             });
             let ok = self.run_mesh_emul(
                 list,
-                p_exec,
+                &p_exec,
                 MeshEmulRun::Indirect {
                     sig: &signature,
                     max,
@@ -8066,7 +8242,7 @@ impl State {
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => self.bind(list, &p, true),
             _ => false,
         };
         if !ran {
@@ -8862,12 +9038,14 @@ mod mesh_batch_tests {
     fn state_clear_resets_fixed_valid_and_mesh_batch_flags() {
         let mut state = Box::<State>::default();
         state.fixed_valid = FIXED_TOPOLOGY | FIXED_VIEWPORTS | FIXED_SCISSORS | FIXED_BLEND | FIXED_STENCIL | FIXED_DEPTH_BOUNDS;
-        state.mesh_epoch_ready = true;
-        state.mesh_ring_needs_uav_barrier = true;
+        state.mesh_bank = 1;
+        state.mesh_bank_chunks_ready = [0b101, 0b010];
+        state.mesh_bank_needs_resume = [true, true];
         state.clear();
         assert_eq!(state.fixed_valid, 0);
-        assert!(!state.mesh_epoch_ready);
-        assert!(!state.mesh_ring_needs_uav_barrier);
+        assert_eq!(state.mesh_bank, 0);
+        assert_eq!(state.mesh_bank_chunks_ready, [0, 0]);
+        assert_eq!(state.mesh_bank_needs_resume, [false, false]);
         assert!(state.mesh_batch.is_empty());
     }
 }

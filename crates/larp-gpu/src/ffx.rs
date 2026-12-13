@@ -361,8 +361,22 @@ fn library_path(library: Library) -> Result<String, String> {
     let named = |var: &str| std::env::var(var).ok().filter(|p| !p.trim().is_empty());
     match library {
         Library::Amd => {
-            let folder =
-                named("LARP_FSR_PATH").ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
+            let folder = match named("LARP_FSR_PATH") {
+                Some(folder) => folder,
+                None => {
+                    let exe = std::env::current_exe().map_err(|e| format!("the executable's folder is not known ({e})"))?;
+                    let dir = exe.parent().ok_or("the executable has no folder")?;
+                    let beside = dir.join("fsr");
+                    let bin_fsr = dir.join("bin").join("fsr");
+                    if beside.join("amd_fidelityfx_loader_dx12.dll").is_file() {
+                        beside.display().to_string()
+                    } else if bin_fsr.join("amd_fidelityfx_loader_dx12.dll").is_file() {
+                        bin_fsr.display().to_string()
+                    } else {
+                        return Err("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)".to_owned());
+                    }
+                }
+            };
             Ok(format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/'])))
         }
         Library::Ditto => {
