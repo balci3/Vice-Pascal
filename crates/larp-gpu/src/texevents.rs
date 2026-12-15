@@ -1154,6 +1154,11 @@ impl Queue {
 /// with the new memory, which replaces the arena only if it still lacks
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
+/// Serializes `Want::Arena` allocations so a burst of parallel `dstorage` workers
+/// never triggers a thundering herd of N × `arena_bytes()` D3D12 `CreateCommittedResource`
+/// calls (e.g. 16 × 192 MB = 3 GB of WDDM pinned memory churn on a single wrap).
+static ARENA_MAKE: Mutex<()> = Mutex::new(());
+
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
     let want = {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1166,6 +1171,34 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             Err(want) => want,
         }
     };
+    if matches!(want, Want::Arena) {
+        let _making = ARENA_MAKE.lock().unwrap_or_else(|e| e.into_inner());
+        // Re-check after acquiring `ARENA_MAKE`: if another worker just installed
+        // a fresh arena, cut from it immediately without creating a duplicate.
+        {
+            let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let q = g.get_or_insert_with(Queue::default);
+            if !may(q) {
+                return None;
+            }
+            if let Ok((cut, _)) = q.cut(len, None) {
+                return Some(then(q, cut));
+            }
+        }
+        let made = make_upload(Want::Arena)?;
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) {
+            drop(g);
+            drop(made);
+            return None;
+        }
+        let (cut, spare) = q.cut(len, Some(made)).ok()?;
+        let r = then(q, cut);
+        drop(g);
+        drop(spare);
+        return Some(r);
+    }
     let made = make_upload(want)?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
@@ -3687,6 +3720,64 @@ pub(crate) struct Drained {
 
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
+/// Maximum number of texture uploads drained per submission (`0` = unlimited).
+fn drain_max_uploads() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("LARP_TEX_DRAIN_MAX_UPLOADS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Maximum total texture bytes drained per submission (`0` = unlimited).
+fn drain_max_bytes() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("LARP_TEX_DRAIN_MAX_MB")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|mb| mb.saturating_mul(1024 * 1024))
+            .unwrap_or(0)
+    })
+}
+
+/// Maximum time in milliseconds spent synchronously detiling unread uploads
+/// during `take()` (`0` = unlimited). Always makes progress on at least 1 upload.
+fn drain_max_ms() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("LARP_TEX_DRAIN_MAX_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Compute how many front uploads fit within the configured count and byte budgets
+/// (always at least 1 if the queue is non-empty).
+fn drain_slice_limit(uploads: &[Pending], max_uploads: usize, max_bytes: u64) -> usize {
+    if uploads.is_empty() {
+        return 0;
+    }
+    let count_cap = if max_uploads > 0 { max_uploads.min(uploads.len()) } else { uploads.len() };
+    if max_bytes == 0 {
+        return count_cap;
+    }
+    let mut bytes = 0u64;
+    let mut limit = 0usize;
+    for p in &uploads[..count_cap] {
+        let sz = p.late.shape.size as u64;
+        if limit > 0 && bytes.saturating_add(sz) > max_bytes {
+            break;
+        }
+        bytes = bytes.saturating_add(sz);
+        limit += 1;
+    }
+    limit.max(1)
+}
+
 /// detiled now. None if nothing waits.
 pub(crate) fn take() -> Option<Drained> {
     let _zone = larp_tracy::zone!("texture events: take for a submission");
@@ -3700,28 +3791,55 @@ pub(crate) fn take() -> Option<Drained> {
             mips::frame();
         }
     }
-    #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
+    let max_uploads = drain_max_uploads();
+    let max_bytes = drain_max_bytes();
+    let max_ms = drain_max_ms();
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
     let (pending, mirrors, unbind) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
+            let limit = drain_slice_limit(&q.uploads, max_uploads, max_bytes);
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
+            q.uploads[..limit].iter().filter(unread).map(|p| p.late.clone()).collect()
         });
+        let mut read_count = 0usize;
         for late in &unread {
+            if max_ms > 0 && read_count > 0 && began.elapsed().as_millis() as u64 >= max_ms {
+                break;
+            }
             read_late(late, true);
+            read_count += 1;
         }
+        let time_exceeded = max_ms > 0 && began.elapsed().as_millis() as u64 >= max_ms;
         let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
+            let mut limit = drain_slice_limit(&q.uploads, max_uploads, max_bytes);
+            if time_exceeded {
+                // Only take the ready prefix so we don't block past the time budget.
+                let ready_prefix = q.uploads[..limit]
+                    .iter()
+                    .take_while(|p| !matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading))
+                    .count();
+                limit = ready_prefix;
+            } else if q.uploads[..limit].iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
                 return None;
             }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
+            if limit == 0 && q.mirrors.is_empty() && q.unbind.is_empty() {
                 return Some(None);
             }
-            q.bytes = 0;
-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
+            let uploads = if limit >= q.uploads.len() {
+                q.bytes = 0;
+                std::mem::take(&mut q.uploads)
+            } else if limit == 0 {
+                Vec::new()
+            } else {
+                let drained: Vec<Pending> = q.uploads.drain(..limit).collect();
+                let drained_bytes: u64 = drained.iter().map(|p| p.late.shape.size as u64).sum();
+                q.bytes = q.bytes.saturating_sub(drained_bytes);
+                drained
+            };
+            Some(Some((uploads, std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
         });
         match taken {
             Some(taken) => break taken?,

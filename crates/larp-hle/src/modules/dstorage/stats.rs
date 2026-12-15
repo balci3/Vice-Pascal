@@ -57,8 +57,19 @@ mod off {
         }
     }
 
-    pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
-        f()
+    pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
+        if !larp_gpu::hitch_active() {
+            return f();
+        }
+        let began = std::time::Instant::now();
+        let out = f();
+        let code = match phase {
+            Phase::Read => 0,
+            Phase::Inflate | Phase::Unpack => 1,
+            Phase::Write | Phase::Store => 2,
+        };
+        larp_gpu::note_dstorage_phase(code, began.elapsed().as_micros() as u64);
+        out
     }
     pub(crate) fn started(_: Stamp) {}
     pub(crate) fn finished(_: &super::super::Request, _: Served) {}

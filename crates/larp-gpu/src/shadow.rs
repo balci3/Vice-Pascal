@@ -1591,8 +1591,16 @@ pub(crate) fn memory_line() {
     let numbered = crate::memory::held();
     let (started, finished) = crate::host::submissions();
     let waiting = crate::host::retired_waiting();
+    let vram = crate::host::host()
+        .and_then(crate::host::Host::video_memory)
+        .map_or_else(
+            || "vram n/a".to_owned(),
+            |[budget, used, _sbudget, shared]| {
+                format!("vram {}/{} MB (shared {} MB)", used >> 20, budget >> 20, shared >> 20)
+            },
+        );
     tracing::info!(
-        "memory: process {} MB private and resident; host copies of title memory {} alive {} MB; placed textures kept \
+        "memory: process {} MB private and resident; {vram}; host copies of title memory {} alive {} MB; placed textures kept \
          {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}",
         crate::host::private_resident() >> 20,
         LIVE[0].load(Ordering::Relaxed),

@@ -539,9 +539,26 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
+/// Maximum number of mip operations drained per submission (`0` = unlimited).
+fn max_ops_per_submission() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("LARP_MIPS_MAX_OPS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
+}
+
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    let mut ops = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let limit = max_ops_per_submission();
+    if limit == 0 || ops.len() <= limit {
+        std::mem::take(&mut *ops)
+    } else {
+        ops.drain(..limit).collect()
+    }
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a

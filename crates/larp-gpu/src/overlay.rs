@@ -15,6 +15,7 @@
 //! on the recording threads.
 
 mod font;
+pub(crate) mod gdi_text;
 pub mod perf;
 
 use std::sync::Mutex;
@@ -177,6 +178,22 @@ pub fn hide() {
     copy::reset_menu_open();
 }
 
+/// Overlay opacity multiplier (`0.15..=1.0`, default `0.88`), configured via
+/// `LARP_OVERLAY_ALPHA` (accepts `0.0..=1.0` or percentage `15..=100`).
+pub(crate) fn overlay_alpha() -> f32 {
+    static ALPHA: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *ALPHA.get_or_init(|| {
+        let Ok(raw) = std::env::var("LARP_OVERLAY_ALPHA") else {
+            return 0.88;
+        };
+        let Ok(v) = raw.trim().parse::<f32>() else {
+            return 0.88;
+        };
+        let norm = if v > 1.0 { v / 100.0 } else { v };
+        norm.clamp(0.15, 1.0)
+    })
+}
+
 /// Shows `panel` in the top left corner from the next present on, in place
 /// of the one shown there.
 pub(crate) fn show_in_corner(panel: Panel) {
@@ -333,7 +350,7 @@ pub(crate) struct Picture {
 /// over the picture by how much of each of the picture's they cover, so
 /// text keeps its shape at a scale that is not whole; at a whole scale
 /// every pixel is covered wholly or not at all.
-fn raster(panel: &Panel, look: Look) -> Picture {
+pub(crate) fn raster(panel: &Panel, look: Look) -> Picture {
     let (w, h) = size(panel, &look);
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
@@ -641,7 +658,7 @@ fn picture(
             Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0, false))
         }
         Content::Animated(paint) => {
-            let t = anim_t.unwrap_or(0.0);
+            let t = anim_t.unwrap_or_else(copy::now_secs);
             let (width, height, pixels) = paint(output.0, output.1, t)?;
             if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
                 return None;
@@ -950,7 +967,7 @@ mod copy {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     static MENU_OPEN_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
-    fn now_secs() -> f32 {
+    pub(super) fn now_secs() -> f32 {
         EPOCH.get_or_init(Instant::now).elapsed().as_secs_f32()
     }
 
@@ -1143,7 +1160,15 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
+            Place::Corner => {
+                if f.Height <= 72 {
+                    let x = (width * 19 / 100).min(width.saturating_sub(f.Width + inset));
+                    let y = height.saturating_sub(f.Height + inset + 6);
+                    (x, y)
+                } else {
+                    (inset, inset)
+                }
+            }
             Place::Top => ((width - f.Width) / 2, inset),
             Place::BottomRight => (width.saturating_sub(f.Width + inset), height.saturating_sub(f.Height + inset)),
         };
@@ -1191,7 +1216,15 @@ mod copy {
                 let y = ((height - f.Height) / 2).saturating_add(slide_y).min(height.saturating_sub(1));
                 ((x, y), alpha)
             }
-            Place::Corner => ((inset, inset), 1.0),
+            Place::Corner => {
+                if f.Height <= 72 {
+                    let x = (width * 19 / 100).min(width.saturating_sub(f.Width + inset));
+                    let y = height.saturating_sub(f.Height + inset + 6);
+                    ((x, y), 1.0)
+                } else {
+                    ((inset, inset), 1.0)
+                }
+            }
             Place::Top => (((width - f.Width) / 2, inset), 1.0),
             Place::BottomRight => ((width.saturating_sub(f.Width + inset), height.saturating_sub(f.Height + inset)), 1.0),
         };

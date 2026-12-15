@@ -9700,7 +9700,13 @@ impl Host {
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission);
+        if hitch_limit() > 0.0 {
+            let t = std::time::Instant::now();
+            self.texture_send(this_submission);
+            HITCH_TEX_SEND_US.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        } else {
+            self.texture_send(this_submission);
+        }
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -9784,7 +9790,12 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                let exec_start = (hitch_limit() > 0.0).then(std::time::Instant::now);
+                let res = self.send_groups(&mut submitted, queue, &lists, &ends);
+                if let Some(t) = exec_start {
+                    HITCH_EXECUTE_US.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
+                res
             });
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
@@ -12903,7 +12914,70 @@ impl Plots {
 }
 
 /// How many counters a hitch line reads ([`hitch_read`]).
-const HITCH_COUNTERS: usize = 8;
+const HITCH_COUNTERS: usize = 18;
+
+/// Monotonic microsecond accumulators for `ExecuteCommandLists`, `Present`,
+/// `texture_send`, and DirectStorage workers (including Read / Decode / Write / Landed
+/// phase breakdown), updated only when `LARP_HITCH_MS` is active.
+static HITCH_EXECUTE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HITCH_PRESENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HITCH_TEX_SEND_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HITCH_DSTORAGE_JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HITCH_DSTORAGE_WORK_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HITCH_DSTORAGE_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HITCH_DSTORAGE_WAIT_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HITCH_DSTORAGE_DEPTH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HITCH_DSTORAGE_READ_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HITCH_DSTORAGE_DECODE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HITCH_DSTORAGE_WRITE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HITCH_DSTORAGE_LANDED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Records microseconds spent in a DirectStorage phase (`0` = Read, `1` = Inflate/Unpack Decode, `2` = Write/Store, `3` = mips::landed).
+pub fn note_dstorage_phase(phase: u8, us: u64) {
+    match phase {
+        0 => {
+            HITCH_DSTORAGE_READ_US.fetch_add(us, Ordering::Relaxed);
+        }
+        1 => {
+            HITCH_DSTORAGE_DECODE_US.fetch_add(us, Ordering::Relaxed);
+        }
+        2 => {
+            HITCH_DSTORAGE_WRITE_US.fetch_add(us, Ordering::Relaxed);
+        }
+        _ => {
+            HITCH_DSTORAGE_LANDED_US.fetch_add(us, Ordering::Relaxed);
+        }
+    }
+}
+
+/// True when `LARP_HITCH_MS` is active (> 0). Used by `larp-hle::modules::dstorage`
+/// to avoid any timing overhead when hitch telemetry is disabled.
+pub fn hitch_active() -> bool {
+    hitch_limit() > 0.0
+}
+
+/// Records `count` newly submitted DirectStorage read requests.
+pub fn note_dstorage_enqueued(count: usize) {
+    if count > 0 {
+        HITCH_DSTORAGE_DEPTH.fetch_add(count as u64, Ordering::Relaxed);
+    }
+}
+
+/// Records one completed DirectStorage read request (`work_us` execution time on worker,
+/// `wait_us` end-to-end Submit->Finish latency).
+pub fn note_dstorage_finished(work_us: u64, wait_us: u64) {
+    let _ = HITCH_DSTORAGE_DEPTH.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |d| {
+        Some(d.saturating_sub(1))
+    });
+    HITCH_DSTORAGE_JOBS.fetch_add(1, Ordering::Relaxed);
+    HITCH_DSTORAGE_WORK_US.fetch_add(work_us, Ordering::Relaxed);
+    HITCH_DSTORAGE_WAIT_MAX_US.fetch_max(wait_us, Ordering::Relaxed);
+}
+
+/// Records a DirectStorage staging-buffer refusal (worker stalled waiting for staging space).
+pub fn note_dstorage_refused() {
+    HITCH_DSTORAGE_REFUSED.fetch_add(1, Ordering::Relaxed);
+}
 
 /// What `LARP_HITCH_MS` holds: the gap, in ms, at or above which a time
 /// between two presents is logged. Unset, empty, not a number and any
@@ -12943,14 +13017,24 @@ fn hitch_read() -> [u64; HITCH_COUNTERS] {
         STARTED.load(Ordering::Relaxed),
         here,
         made,
+        HITCH_EXECUTE_US.load(Ordering::Relaxed),
+        HITCH_PRESENT_US.load(Ordering::Relaxed),
+        HITCH_TEX_SEND_US.load(Ordering::Relaxed),
+        HITCH_DSTORAGE_JOBS.load(Ordering::Relaxed),
+        HITCH_DSTORAGE_WORK_US.load(Ordering::Relaxed),
+        HITCH_DSTORAGE_REFUSED.load(Ordering::Relaxed),
+        HITCH_DSTORAGE_READ_US.load(Ordering::Relaxed),
+        HITCH_DSTORAGE_DECODE_US.load(Ordering::Relaxed),
+        HITCH_DSTORAGE_WRITE_US.load(Ordering::Relaxed),
+        HITCH_DSTORAGE_LANDED_US.load(Ordering::Relaxed),
     ]
 }
 
 /// `LARP_HITCH_MS` (default off): each time between two of the title's
 /// presents at or above this many ms is logged with where its time went;
-/// what is left over (`other`) is outside our submissions: the title's own
-/// threads, our locks, a title thread waiting for a pipeline being made,
-/// the present.
+/// what is left over (`other`) is outside our submissions, execute, and
+/// present: the title's own threads, our locks, a title thread waiting for
+/// a pipeline being made or DirectStorage.
 fn hitch_line(last: &mut [u64; HITCH_COUNTERS], gap_ms: f64) {
     let limit = hitch_limit();
     if limit <= 0.0 {
@@ -12960,25 +13044,48 @@ fn hitch_line(last: &mut [u64; HITCH_COUNTERS], gap_ms: f64) {
     if gap_ms >= limit {
         let d: [u64; HITCH_COUNTERS] = std::array::from_fn(|i| now[i].saturating_sub(last[i]));
         let ms = |us: u64| us as f64 / 1e3;
-        let ours = ms(d[0]) + ms(d[1]) + ms(d[2]);
+        let ours = ms(d[0]) + ms(d[1]) + ms(d[2]) + ms(d[8]) + ms(d[9]);
         // Pipelines being made right now (a gauge, not a count of this gap):
         // the title thread waiting for one is what `other` holds.
         let being_made = crate::pipeline::host_counts()[2];
+        let vram = host().and_then(Host::video_memory).map_or_else(
+            || "vram=n/a".to_owned(),
+            |[budget, used, _sbudget, shared]| {
+                format!("vram={}/{}MB shared={}MB", used >> 20, budget >> 20, shared >> 20)
+            },
+        );
+        let ds_wait_max_us = HITCH_DSTORAGE_WAIT_MAX_US.swap(0, Ordering::Relaxed);
+        let ds_depth = HITCH_DSTORAGE_DEPTH.load(Ordering::Relaxed);
         tracing::warn!(
-            "hitch: {gap_ms:.1} ms between presents: preparing {:.1} ms (title memory copies {:.1}), waiting for the card {:.1}, \
-             copying back {:.1}, other {:.1}; {} draws, {} submissions, {} pipelines made on a waiting title thread, \
-             {} made in all, {} being made now",
+            "hitch: {gap_ms:.1} ms between presents: preparing {:.1} ms (tex_send {:.1}, title memory copies {:.1}), execute {:.1}, \
+             present {:.1}, waiting for the card {:.1}, copying back {:.1}, other {:.1}; {vram}; \
+             dstorage(jobs={} work={:.1}ms [read={:.1}ms decode={:.1}ms write={:.1}ms landed={:.1}ms] wait_max={:.1}ms depth={} refused={}); \
+             {} draws, {} submissions, {} pipelines made on a waiting title thread, {} made in all, {} being made now",
             ms(d[0]),
+            ms(d[10]),
             ms(d[3]),
+            ms(d[8]),
+            ms(d[9]),
             ms(d[1]),
             ms(d[2]),
             (gap_ms - ours).max(0.0),
+            d[11],
+            ms(d[12]),
+            ms(d[14]),
+            ms(d[15]),
+            ms(d[16]),
+            ms(d[17]),
+            ms(ds_wait_max_us),
+            ds_depth,
+            d[13],
             d[4],
             d[5],
             d[6],
             d[7],
             being_made,
         );
+    } else {
+        HITCH_DSTORAGE_WAIT_MAX_US.store(0, Ordering::Relaxed);
     }
     *last = now;
 }
@@ -13662,8 +13769,12 @@ impl Host {
                 if streamline {
                     crate::slfg::after_present();
                 }
+                let present_elapsed = called.elapsed();
+                if hitch_limit() > 0.0 {
+                    HITCH_PRESENT_US.fetch_add(present_elapsed.as_micros() as u64, Ordering::Relaxed);
+                }
                 if flown != 0 {
-                    present_ahead(flown, air, called.elapsed());
+                    present_ahead(flown, air, present_elapsed);
                 }
             }
             p.meter.frame(p.hwnd);

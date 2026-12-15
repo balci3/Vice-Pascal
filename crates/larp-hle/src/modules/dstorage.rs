@@ -390,9 +390,9 @@ struct Lane {
     /// Enqueued, not yet submitted.
     unsubmitted: Vec<Command>,
     /// Submitted, by sequence number: reads not started (with when they
-    /// were submitted, and their destination: [`Command::Read`]), status
-    /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
+    /// were submitted, optional hitch timestamp, and their destination: [`Command::Read`]),
+    /// status entries not written, reads running, and failures not yet reported.
+    reads: VecDeque<(u64, Request, Stamp, Option<std::time::Instant>, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -415,6 +415,7 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
+    submitted_at: Option<std::time::Instant>,
 }
 
 // SAFETY: as for `Lane`.
@@ -446,13 +447,17 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let bg_mask = crate::modules::placement::background_cores();
+        let default_workers = bg_mask
+            .map(|m| (m.count_ones() as usize).max(4))
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
             .unwrap_or(default_workers);
+        let staging_mb = staging_override().unwrap_or(STAGING) >> 20;
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -461,7 +466,12 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::info!(
+            workers = started,
+            staging_mb,
+            pinned_bg = bg_mask.is_some(),
+            "dstorage: workers started"
+        );
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -495,6 +505,7 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    crate::modules::placement::background_thread();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -503,6 +514,7 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
+        let work_began = job.submitted_at.map(|_| std::time::Instant::now());
         let result = execute(&job.request, job.into.as_ref());
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
@@ -511,7 +523,18 @@ fn work(scheduler: &'static Scheduler) {
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
         if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
+            if job.submitted_at.is_some() {
+                let t = std::time::Instant::now();
+                larp_gpu::mips::landed(into, result.is_ok());
+                larp_gpu::note_dstorage_phase(3, t.elapsed().as_micros() as u64);
+            } else {
+                larp_gpu::mips::landed(into, result.is_ok());
+            }
+        }
+        if let Some(submitted) = job.submitted_at {
+            let work_us = work_began.map_or(0, |t| t.elapsed().as_micros() as u64);
+            let wait_us = submitted.elapsed().as_micros() as u64;
+            larp_gpu::note_dstorage_finished(work_us, wait_us);
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         lanes = scheduler.lock();
@@ -539,9 +562,12 @@ impl Lanes {
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             stats::refused();
+            if larp_gpu::hitch_active() {
+                larp_gpu::note_dstorage_refused();
+            }
             return None;
         }
-        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let (seq, request, queued, submitted_at, into) = lane.reads.pop_front()?;
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -556,6 +582,7 @@ impl Lanes {
             into,
             staging,
             queued,
+            submitted_at,
         })
     }
 
@@ -592,16 +619,24 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        let hitch_now = larp_gpu::hitch_active().then(std::time::Instant::now);
+        let mut reads_added = 0usize;
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, into) => {
+                    lane.reads.push_back((seq, request, now, hitch_now, into));
+                    reads_added += 1;
+                }
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
                 }
             }
+        }
+        if hitch_now.is_some() && reads_added > 0 {
+            larp_gpu::note_dstorage_enqueued(reads_added);
         }
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
@@ -675,7 +710,7 @@ fn close_lane(id: u64) {
     for command in lane.unsubmitted.drain(..) {
         if let Command::Read(r, _) = command { destinations.remove(r.address_destination()); }
     }
-    for (_, r, _, _) in lane.reads.drain(..) { destinations.remove(r.address_destination()); }
+    for (_, r, _, _, _) in lane.reads.drain(..) { destinations.remove(r.address_destination()); }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler

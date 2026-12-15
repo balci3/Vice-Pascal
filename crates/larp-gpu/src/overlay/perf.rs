@@ -174,7 +174,11 @@ mod sampler {
                 Some(paint_compact_pill(&fps_text, gen_text.as_deref(), &ms_text, anim_t))
             }));
         } else {
-            super::super::show_in_corner(s.panel());
+            let (fps_text, gen_text, ms_text) = s.compact_metrics();
+            let panel = s.panel();
+            super::super::show_corner_animated(std::sync::Arc::new(move |_w, _h, anim_t| {
+                Some(paint_detailed_card(&panel, &fps_text, gen_text.as_deref(), &ms_text, anim_t))
+            }));
         }
     }
 
@@ -441,8 +445,9 @@ mod sampler {
     }
 
     /// Stage 1 (Compact) Vice Pascal FPS card: plays the embedded 30-frame Vice City
-    /// palm sunset GIF behind bold Respondent-style FPS/ms readouts and signature.
+    /// palm sunset GIF behind crisp TrueType `Bahnschrift` / `Segoe UI` readouts.
     fn paint_compact_pill(fps: &str, gen_fps: Option<&str>, ms: &str, anim_t: f32) -> (u32, u32, Vec<[u8; 4]>) {
+        use super::super::gdi_text::{Weight, draw_text, measure_text};
         const GIF_W: u32 = 232;
         const GIF_H: u32 = 58;
         const GIF_FRAMES: usize = 30;
@@ -450,11 +455,107 @@ mod sampler {
         static VICE_GIF: &[u8] = include_bytes!("vice_gif.bin");
         let frame_idx = ((anim_t * 15.0) as usize) % GIF_FRAMES;
         let frame = &VICE_GIF[frame_idx * FRAME_BYTES..(frame_idx + 1) * FRAME_BYTES];
-        let text_w = |s: &str| -> u32 { s.chars().map(|c| if c == ' ' { 8 } else { 11 }).sum() };
         let (w, h) = (GIF_W, GIF_H);
         let mut buf = vec![[0u8; 4]; (w * h) as usize];
         let r = 10.0f32;
         let (fw, fh) = (w as f32, h as f32);
+        let pulse = (anim_t * 2.2).sin() * 0.5 + 0.5;
+        for py in 0..h {
+            let fy = py as f32 + 0.5;
+            for px in 0..w {
+                let fx = px as f32 + 0.5;
+                let qx = (fx - fw * 0.5).abs() - (fw * 0.5 - r);
+                let qy = (fy - fh * 0.5).abs() - (fh * 0.5 - r);
+                let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                if dist <= 0.5 {
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    let border = (1.0 - (dist + 1.15).abs()).clamp(0.0, 1.0);
+                    let si = ((py * GIF_W + px) * 3) as usize;
+                    let bg = [
+                        (f32::from(frame[si]) * 0.72) as u8,
+                        (f32::from(frame[si + 1]) * 0.68) as u8,
+                        (f32::from(frame[si + 2]) * 0.74) as u8,
+                    ];
+                    let col = if border > 0.1 {
+                        let gx = (fx / fw).clamp(0.0, 1.0);
+                        let br = 255.0 - gx * 60.0 + pulse * 15.0;
+                        let bg_c = 70.0 + gx * 120.0;
+                        let bb = 160.0 + gx * 85.0;
+                        [
+                            (f32::from(bg[0]) + (br.min(255.0) - f32::from(bg[0])) * border * 0.82) as u8,
+                            (f32::from(bg[1]) + (bg_c.min(255.0) - f32::from(bg[1])) * border * 0.82) as u8,
+                            (f32::from(bg[2]) + (bb.min(255.0) - f32::from(bg[2])) * border * 0.82) as u8,
+                        ]
+                    } else {
+                        bg
+                    };
+                    buf[(py * w + px) as usize] = [col[0], col[1], col[2], (242.0 * cov * super::super::overlay_alpha()) as u8];
+                }
+            }
+        }
+        let fps_w = draw_text(&mut buf, w, h, 14, 13, fps, "Bahnschrift", 30, Weight::Bold, [255, 255, 255], true);
+        let _ = draw_text(&mut buf, w, h, 14 + fps_w + 5, 26, "FPS", "Bahnschrift", 14, Weight::SemiBold, [255, 220, 130], true);
+        let ms_label = if let Some(g) = gen_fps { format!("{g} {ms}") } else { ms.to_owned() };
+        let ms_w = measure_text(&ms_label, "Bahnschrift", 15, Weight::SemiBold);
+        let _ = draw_text(&mut buf, w, h, (w as i32 - ms_w - 12).max(90), 10, &ms_label, "Bahnschrift", 15, Weight::SemiBold, [115, 240, 255], true);
+        let sig = "Vice Pascal";
+        let sig_w = measure_text(sig, "Segoe UI", 13, Weight::SemiBold);
+        let _ = draw_text(&mut buf, w, h, (w as i32 - sig_w - 12).max(90), 31, sig, "Segoe UI", 13, Weight::SemiBold, [255, 185, 220], true);
+        (w, h, buf)
+    }
+
+    fn tone_rgb(tone: Tone) -> [u8; 3] {
+        match tone {
+            Tone::Heading => [255, 110, 190],
+            Tone::Text => [235, 232, 245],
+            Tone::Dim => [165, 155, 185],
+            Tone::Value => [115, 238, 255],
+            Tone::Fixed => [255, 196, 95],
+            Tone::Now => [120, 240, 175],
+            Tone::Later => [255, 150, 120],
+            Tone::Rgb(c) => c,
+        }
+    }
+
+    /// Stage 2 (Detailed) Vice Pascal telemetry card: animated sunset palm header banner,
+    /// rounded translucent plum-glass body, smooth frametime graph, and crisp TrueType rows.
+    fn paint_detailed_card(panel: &Panel, fps: &str, gen_fps: Option<&str>, ms: &str, anim_t: f32) -> (u32, u32, Vec<[u8; 4]>) {
+        use super::super::gdi_text::{Weight, draw_text, measure_text};
+        const GIF_W: u32 = 232;
+        const GIF_H: u32 = 58;
+        const GIF_FRAMES: usize = 30;
+        const FRAME_BYTES: usize = (GIF_W * GIF_H * 3) as usize;
+        static VICE_GIF: &[u8] = include_bytes!("vice_gif.bin");
+
+        let w: u32 = 344;
+        let header_h: u32 = 62;
+        let graph_h: u32 = 34;
+        let row_h: u32 = 21;
+        let bar_h: u32 = 12;
+
+        // Calculate dynamic height from panel rows (skipping Head & Bars which we draw custom).
+        let mut body_h: u32 = 10;
+        let mut bars_data: Option<&[(u8, Tone)]> = None;
+        for row in &panel.rows {
+            match &row.band {
+                Band::Head => {}
+                Band::Bars(b) => bars_data = Some(b.as_slice()),
+                Band::Meter { .. } => body_h += bar_h,
+                Band::Rule => body_h += 6,
+                Band::Plain | Band::Title | Band::Selected => body_h += row_h,
+            }
+        }
+        let h: u32 = header_h + graph_h + body_h + 10;
+        let mut buf = vec![[0u8; 4]; (w * h) as usize];
+
+        let frame_idx = ((anim_t * 15.0) as usize) % GIF_FRAMES;
+        let frame = &VICE_GIF[frame_idx * FRAME_BYTES..(frame_idx + 1) * FRAME_BYTES];
+        let pulse = (anim_t * 2.2).sin() * 0.5 + 0.5;
+        let r = 12.0f32;
+        let (fw, fh) = (w as f32, h as f32);
+        let alpha_scale = super::super::overlay_alpha();
+
+        // Rounded card background: animated Vice sunset header + translucent dark-plum glass body.
         for py in 0..h {
             let fy = py as f32 + 0.5;
             for px in 0..w {
@@ -465,21 +566,140 @@ mod sampler {
                 if dist <= 0.5 {
                     let cov = (0.5 - dist).clamp(0.0, 1.0);
                     let border = (1.0 - (dist + 1.2).abs()).clamp(0.0, 1.0);
-                    let si = ((py * GIF_W + px) * 3) as usize;
-                    let bg = [(f32::from(frame[si]) * 0.72) as u8, (f32::from(frame[si + 1]) * 0.68) as u8, (f32::from(frame[si + 2]) * 0.74) as u8];
-                    let col = if border > 0.1 { [(f32::from(bg[0]) + (255.0 - f32::from(bg[0])) * border * 0.78) as u8, (f32::from(bg[1]) + (62.0 - f32::from(bg[1])) * border * 0.78) as u8, (f32::from(bg[2]) + (150.0 - f32::from(bg[2])) * border * 0.78) as u8] } else { bg };
-                    buf[(py * w + px) as usize] = [col[0], col[1], col[2], (238.0 * cov) as u8];
+                    let bg = if py < header_h {
+                        let gx = ((px * GIF_W) / w).min(GIF_W - 1);
+                        let gy = ((py * GIF_H) / header_h).min(GIF_H - 1);
+                        let si = ((gy * GIF_W + gx) * 3) as usize;
+                        // Smooth fade into glass body on the bottom 10px of header.
+                        let fade = if py + 10 > header_h {
+                            (header_h - py) as f32 / 10.0
+                        } else {
+                            1.0
+                        };
+                        [
+                            (f32::from(frame[si]) * 0.70 * fade + 16.0 * (1.0 - fade)) as u8,
+                            (f32::from(frame[si + 1]) * 0.65 * fade + 11.0 * (1.0 - fade)) as u8,
+                            (f32::from(frame[si + 2]) * 0.74 * fade + 26.0 * (1.0 - fade)) as u8,
+                        ]
+                    } else {
+                        [16, 11, 26]
+                    };
+                    let col = if border > 0.08 {
+                        let t = ((fx / fw) + (fy / fh) * 0.35 + pulse * 0.25).fract();
+                        let br = 255.0 - t * 90.0;
+                        let bg_c = 75.0 + t * 145.0;
+                        let bb = 175.0 + t * 80.0;
+                        [
+                            (f32::from(bg[0]) + (br.min(255.0) - f32::from(bg[0])) * border * 0.80) as u8,
+                            (f32::from(bg[1]) + (bg_c.min(255.0) - f32::from(bg[1])) * border * 0.80) as u8,
+                            (f32::from(bg[2]) + (bb.min(255.0) - f32::from(bg[2])) * border * 0.80) as u8,
+                        ]
+                    } else {
+                        bg
+                    };
+                    let base_a = if py < header_h { 244.0 } else { 226.0 };
+                    buf[(py * w + px) as usize] = [col[0], col[1], col[2], (base_a * cov * alpha_scale) as u8];
                 }
             }
         }
-        let mut x = 14u32;
-        for ch in fps.chars() { x += draw_respondent_char(&mut buf, w, h, x, 17, ch, 3, [255, 255, 255]); }
-        x += 6;
-        draw_ascii(&mut buf, w, h, x, 26, "FPS", [255, 224, 150]);
-        x += text_w("FPS") + 10;
-        if let Some(g) = gen_fps { draw_ascii(&mut buf, w, h, x, 11, g, GENERATED); draw_ascii(&mut buf, w, h, x + text_w(g) + 4, 11, ms, [110, 238, 255]); } else { draw_ascii(&mut buf, w, h, x, 11, ms, [110, 238, 255]); }
-        let sig_x = w.saturating_sub(text_w("Vice Pascal") + 10);
-        draw_ascii(&mut buf, w, h, sig_x, 33, "Vice Pascal", [255, 190, 225]);
+
+        // Header typography (Vice Pascal sunset banner).
+        let fps_w = draw_text(&mut buf, w, h, 16, 13, fps, "Bahnschrift", 34, Weight::Bold, [255, 255, 255], true);
+        let _ = draw_text(&mut buf, w, h, 16 + fps_w + 6, 28, "FPS", "Bahnschrift", 15, Weight::SemiBold, [255, 222, 135], true);
+        let ms_label = if let Some(g) = gen_fps { format!("{g}  {ms}") } else { ms.to_owned() };
+        let ms_w = measure_text(&ms_label, "Bahnschrift", 17, Weight::SemiBold);
+        let _ = draw_text(&mut buf, w, h, (w as i32 - ms_w - 16).max(120), 11, &ms_label, "Bahnschrift", 17, Weight::SemiBold, [115, 242, 255], true);
+        let sig = "Vice Pascal";
+        let sig_w = measure_text(sig, "Segoe UI", 13, Weight::SemiBold);
+        let _ = draw_text(&mut buf, w, h, (w as i32 - sig_w - 16).max(120), 34, sig, "Segoe UI", 13, Weight::SemiBold, [255, 185, 222], true);
+
+        // Frametime bar graph.
+        let gx0: u32 = 14;
+        let gw: u32 = w - 28;
+        let gy0: u32 = header_h + 4;
+        let gh: u32 = graph_h - 8;
+        // Subtle graph track background.
+        for py in gy0..(gy0 + gh) {
+            for px in gx0..(gx0 + gw) {
+                blend_px(&mut buf, w, h, px as i32, py as i32, [34, 22, 52], 0.55);
+            }
+        }
+        if let Some(bars) = bars_data
+            && !bars.is_empty()
+        {
+            let n = bars.len();
+            let bar_step = gw as f32 / n as f32;
+            for (i, &(height_u8, tone)) in bars.iter().enumerate() {
+                let bh_px = ((f32::from(height_u8) / 255.0) * (gh as f32 - 2.0)).max(1.0) as u32;
+                let x_start = gx0 + (i as f32 * bar_step) as u32;
+                let x_end = (gx0 + ((i + 1) as f32 * bar_step) as u32).max(x_start + 1).min(gx0 + gw);
+                let col = tone_rgb(tone);
+                for py in (gy0 + gh - bh_px)..(gy0 + gh) {
+                    for px in x_start..x_end {
+                        blend_px(&mut buf, w, h, px as i32, py as i32, col, 0.92);
+                    }
+                }
+            }
+        }
+
+        // Telemetry rows.
+        let mut cy = (header_h + graph_h + 4) as i32;
+        for row in &panel.rows {
+            match &row.band {
+                Band::Head | Band::Bars(_) => {}
+                Band::Rule => {
+                    for px in gx0..(gx0 + gw) {
+                        blend_px(&mut buf, w, h, px as i32, cy + 2, [255, 150, 210], 0.22);
+                    }
+                    cy += 6;
+                }
+                Band::Meter { parts, mark, .. } => {
+                    // Segmented VRAM bar.
+                    let bar_y = (cy + 3) as u32;
+                    let mut x_acc = 0.0f32;
+                    for py in bar_y..(bar_y + 5) {
+                        for px in gx0..(gx0 + gw) {
+                            blend_px(&mut buf, w, h, px as i32, py as i32, [40, 28, 58], 0.7);
+                        }
+                    }
+                    for &(share_u16, col) in parts {
+                        let seg_w = (f32::from(share_u16) / 65535.0) * gw as f32;
+                        let sx0 = gx0 + x_acc as u32;
+                        let sx1 = (gx0 + (x_acc + seg_w) as u32).min(gx0 + gw);
+                        for py in bar_y..(bar_y + 5) {
+                            for px in sx0..sx1 {
+                                blend_px(&mut buf, w, h, px as i32, py as i32, col, 0.95);
+                            }
+                        }
+                        x_acc += seg_w;
+                    }
+                    if let Some(m) = mark {
+                        let mx = (gx0 + ((f32::from(*m) / 65535.0) * gw as f32) as u32).min(gx0 + gw - 1);
+                        for py in bar_y.saturating_sub(1)..(bar_y + 6) {
+                            blend_px(&mut buf, w, h, mx as i32, py as i32, [255, 255, 255], 0.85);
+                        }
+                    }
+                    cy += bar_h as i32;
+                }
+                Band::Plain | Band::Title | Band::Selected => {
+                    // Subtle row divider.
+                    for px in gx0..(gx0 + gw) {
+                        blend_px(&mut buf, w, h, px as i32, cy + row_h as i32 - 1, [255, 255, 255], 0.06);
+                    }
+                    if let Some(left) = row.spans.first() {
+                        let col = tone_rgb(left.tone);
+                        let _ = draw_text(&mut buf, w, h, 14, cy + 2, &left.text, "Segoe UI", 14, Weight::Normal, col, false);
+                    }
+                    if row.spans.len() >= 2 {
+                        let right = &row.spans[row.spans.len() - 1];
+                        let col = tone_rgb(right.tone);
+                        let rw = measure_text(&right.text, "Bahnschrift", 14, Weight::SemiBold);
+                        let _ = draw_text(&mut buf, w, h, (w as i32 - rw - 14).max(120), cy + 2, &right.text, "Bahnschrift", 14, Weight::SemiBold, col, false);
+                    }
+                    cy += row_h as i32;
+                }
+            }
+        }
         (w, h, buf)
     }
 

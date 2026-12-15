@@ -577,6 +577,11 @@ pub(crate) fn skip_no_shadow_dsv(resource: This) -> bool {
     no_shadows() && square_shadow_dsv(resource)
 }
 
+/// Default direct-draw group threshold for `smart3` on Cascade 2: skips tiny
+/// clutter/bush shadow draws (`<= 16` groups) while keeping larger buildings,
+/// trees, vehicles, and indirect draws.
+const SMART3_DEFAULT_MIN_GROUPS: u32 = 16;
+
 /// `LARP_SKIP_SHADOW_MESH` (S28): which cascades of a depth-only shadow target
 /// keep their emulated mesh draws. `KeepAll` is the frozen legacy path.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -592,6 +597,10 @@ pub(crate) enum ShadowMeshPolicy {
     /// every local-light shadow array (the small square slice textures that
     /// cost the indoors/night frames). Outdoors looks like `KeepNear(N)`.
     SunNear(u32),
+    /// Keep cascades `0..keep` unconditionally, drop cascades `> keep`, and on
+    /// boundary cascade `keep` drop only small `Direct(groups <= min_groups)`
+    /// clutter draws while keeping large direct and all indirect draws.
+    SmartNear { keep: u32, min_groups: u32 },
 }
 
 impl ShadowMeshPolicy {
@@ -599,6 +608,8 @@ impl ShadowMeshPolicy {
     /// unset/`""`/`0`/`off`/`false`/`none` → [`KeepAll`](Self::KeepAll);
     /// `1`/`all`/`true`/`on` → [`SkipAll`](Self::SkipAll);
     /// `far`/`near`/`smart` → [`KeepNear(2)`](Self::KeepNear);
+    /// `smart3` → [`SmartNear { keep: 2, min_groups: 16 }`](Self::SmartNear),
+    /// `smart3=N` → [`SmartNear { keep: 2, min_groups: N }`](Self::SmartNear) (`N=0` → `KeepNear(3)`);
     /// `sun`/`sunonly` → [`SunNear(2)`](Self::SunNear), `sun=N` → `SunNear(N)`;
     /// `keep=N`/`near=N` → `KeepNear(N)` (`N=0` → [`SkipAll`](Self::SkipAll));
     /// anything else → `KeepAll`.
@@ -608,20 +619,23 @@ impl ShadowMeshPolicy {
             "" | "0" | "off" | "false" | "none" => Self::KeepAll,
             "1" | "all" | "true" | "on" => Self::SkipAll,
             "far" | "near" | "smart" => Self::KeepNear(2),
+            "smart3" => Self::SmartNear { keep: 2, min_groups: SMART3_DEFAULT_MIN_GROUPS },
             "sun" | "sunonly" => Self::SunNear(2),
-            _ => match v
-                .strip_prefix("keep=")
-                .or_else(|| v.strip_prefix("near="))
-                .and_then(|s| s.parse::<u32>().ok())
-            {
-                Some(0) => Self::SkipAll,
-                Some(n) => Self::KeepNear(n),
-                None => match v.strip_prefix("sun=").and_then(|s| s.parse::<u32>().ok()) {
-                    Some(0) => Self::SkipAll,
-                    Some(n) => Self::SunNear(n),
-                    None => Self::KeepAll,
-                },
-            },
+            _ => {
+                if let Some(n) = v
+                    .strip_prefix("keep=")
+                    .or_else(|| v.strip_prefix("near="))
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    if n == 0 { Self::SkipAll } else { Self::KeepNear(n) }
+                } else if let Some(n) = v.strip_prefix("sun=").and_then(|s| s.parse::<u32>().ok()) {
+                    if n == 0 { Self::SkipAll } else { Self::SunNear(n) }
+                } else if let Some(n) = v.strip_prefix("smart3=").and_then(|s| s.parse::<u32>().ok()) {
+                    if n == 0 { Self::KeepNear(3) } else { Self::SmartNear { keep: 2, min_groups: n } }
+                } else {
+                    Self::KeepAll
+                }
+            }
         }
     }
 
@@ -632,6 +646,9 @@ impl ShadowMeshPolicy {
             Self::SkipAll => "skip_all".into(),
             Self::KeepNear(n) => format!("keep_near({n})").into(),
             Self::SunNear(n) => format!("sun_near({n})").into(),
+            Self::SmartNear { keep, min_groups } => {
+                format!("smart_near(keep={keep},min_groups={min_groups})").into()
+            }
         }
     }
 }
@@ -5811,40 +5828,18 @@ impl State {
         true
     }
 
-    /// `LARP_SKIP_SHADOW_MESH` (S28): an emulated mesh draw into a depth-only
-    /// (no colour target), square viewport of a shadow target whose cascade the
-    /// policy drops. Cascade 0 is the near one: the 1280x5120 four-cascade
-    /// vertical atlas indexes by `TopLeftY / vp_h` (or the depth view's array
-    /// slice), while the single-slice 1536x1536 local square is cascade 0 and
-    /// stays under `keep=2`.
-    fn skip_shadow_mesh(&self) -> bool {
-        static POLICY: std::sync::OnceLock<ShadowMeshPolicy> = std::sync::OnceLock::new();
-        let policy = *POLICY.get_or_init(|| {
-            let Some(raw) = std::env::var("LARP_SKIP_SHADOW_MESH").ok() else {
-                return ShadowMeshPolicy::KeepAll;
-            };
-            let policy = ShadowMeshPolicy::parse(&raw);
-            if policy != ShadowMeshPolicy::KeepAll {
-                tracing::info!(
-                    "cascade-selective shadow mesh skip enabled (LARP_SKIP_SHADOW_MESH={}) policy={}",
-                    raw.trim(),
-                    policy.label()
-                );
-            }
-            policy
-        });
-        // Legacy: unset/`0`/unknown keeps today's path untouched.
-        if policy == ShadowMeshPolicy::KeepAll {
-            return false;
-        }
+    /// True when the current draw targets a depth-only (no colour target) square
+    /// Classifies a depth-only, square-viewport shadow pass, returning
+    /// `(tex_w, tex_h, first_slice, cascade_idx, sun_atlas, vp_x, vp_y, vp_w)`.
+    /// Returns `None` for colour passes, non-depth passes, and non-square
+    /// main-scene Z-prepasses.
+    fn shadow_pass_info(&self) -> Option<(u32, u32, u32, u32, bool, u32, u32, u32)> {
         if !self.target_handles.iter().all(|&t| t == 0) || self.depth_handle == 0 {
-            return false;
+            return None;
         }
-        let Some(vp) = self.viewports.first() else {
-            return false;
-        };
+        let vp = self.viewports.first()?;
         if !(vp.Width > 0.0 && vp.Width == vp.Height) {
-            return false;
+            return None;
         }
         let (tex_w, tex_h, first_slice) = self.depth_shadow_meta;
         let cascade_idx = if first_slice > 0 {
@@ -5865,40 +5860,96 @@ impl State {
         // textures the viewport covers whole, or name by an array slice.
         let sun_atlas = first_slice == 0
             && (tex_w as f32 > vp.Width + 0.5 || tex_h as f32 > vp.Height + 0.5);
+        Some((
+            tex_w,
+            tex_h,
+            first_slice,
+            cascade_idx,
+            sun_atlas,
+            vp.TopLeftX.round().max(0.0) as u32,
+            vp.TopLeftY.round().max(0.0) as u32,
+            vp.Width.round().max(0.0) as u32,
+        ))
+    }
+
+    /// `LARP_SKIP_SHADOW_MESH` (S28): an emulated mesh draw into a depth-only
+    /// (no colour target), square viewport of a shadow target whose cascade the
+    /// policy drops. Cascade 0 is the near one: the 1280x5120 four-cascade
+    /// vertical atlas indexes by `TopLeftY / vp_h` (or the depth view's array
+    /// slice), while the single-slice 1536x1536 local square is cascade 0 and
+    /// stays under `keep=2`.
+    fn skip_shadow_mesh(&self, run: &MeshEmulRun<'_>) -> bool {
+        static POLICY: std::sync::OnceLock<ShadowMeshPolicy> = std::sync::OnceLock::new();
+        let policy = *POLICY.get_or_init(|| {
+            let Some(raw) = std::env::var("LARP_SKIP_SHADOW_MESH").ok() else {
+                return ShadowMeshPolicy::KeepAll;
+            };
+            let policy = ShadowMeshPolicy::parse(&raw);
+            if policy != ShadowMeshPolicy::KeepAll {
+                tracing::info!(
+                    "cascade-selective shadow mesh skip enabled (LARP_SKIP_SHADOW_MESH={}) policy={}",
+                    raw.trim(),
+                    policy.label()
+                );
+            }
+            policy
+        });
+        // Legacy: unset/`0`/unknown keeps today's path untouched.
+        if policy == ShadowMeshPolicy::KeepAll {
+            return false;
+        }
+        let Some((tex_w, tex_h, first_slice, cascade_idx, sun_atlas, vp_x, vp_y, vp_w)) =
+            self.shadow_pass_info()
+        else {
+            return false;
+        };
+        let direct_groups = match run {
+            MeshEmulRun::Direct(x) => Some(*x),
+            MeshEmulRun::Indirect { .. } => None,
+        };
         let skip = match policy {
             ShadowMeshPolicy::KeepAll => false,
             ShadowMeshPolicy::SkipAll => true,
             ShadowMeshPolicy::KeepNear(keep) => cascade_idx >= keep,
             ShadowMeshPolicy::SunNear(keep) => !(sun_atlas && cascade_idx < keep),
+            ShadowMeshPolicy::SmartNear { keep, min_groups } => {
+                if !sun_atlas {
+                    cascade_idx > keep
+                } else if cascade_idx > keep {
+                    true
+                } else if cascade_idx == keep {
+                    direct_groups.is_some_and(|g| g <= min_groups)
+                } else {
+                    false
+                }
+            }
         };
         // One-time diagnostic summary so the run's log can verify the exact
-        // cascade layout (one line, after the first 40k shadow-mesh draws).
+        // cascade layout and Direct/Indirect split (one line, after first 40k draws).
         static DIAG_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !DIAG_DONE.load(Ordering::Relaxed) {
             static DIAG_LOCK: std::sync::Mutex<(
                 u64,
-                std::collections::BTreeMap<(u32, u32, u32, u32, u32, u32), (u64, u64)>,
+                std::collections::BTreeMap<(u32, u32, u32, u32, u32, u32), (u64, u64, u64, u64)>,
             )> = std::sync::Mutex::new((0, std::collections::BTreeMap::new()));
             if let Ok(mut g) = DIAG_LOCK.try_lock() {
                 g.0 += 1;
-                let key = (
-                    tex_w,
-                    tex_h,
-                    first_slice,
-                    vp.TopLeftX.round().max(0.0) as u32,
-                    vp.TopLeftY.round().max(0.0) as u32,
-                    vp.Width.round().max(0.0) as u32,
-                );
-                let entry = g.1.entry(key).or_insert((0, 0));
+                let key = (tex_w, tex_h, first_slice, vp_x, vp_y, vp_w);
+                let entry = g.1.entry(key).or_insert((0, 0, 0, 0));
                 entry.0 += 1;
                 if skip {
                     entry.1 += 1;
                 }
+                if direct_groups.is_some() {
+                    entry.2 += 1;
+                } else {
+                    entry.3 += 1;
+                }
                 if g.0 >= 40_000 && !DIAG_DONE.swap(true, Ordering::Relaxed) {
                     let mut parts = Vec::new();
-                    for ((tw, th, sl, vx, vy, vw), (tot, sk)) in &g.1 {
+                    for ((tw, th, sl, vx, vy, vw), (tot, sk, dir, ind)) in &g.1 {
                         parts.push(format!(
-                            "tex={tw}x{th}[s{sl}] vp=({vx},{vy},{vw}x{vw}): {sk}/{tot} skipped"
+                            "tex={tw}x{th}[s{sl}] vp=({vx},{vy},{vw}x{vw}): {sk}/{tot} skipped (dir={dir} ind={ind})"
                         ));
                     }
                     tracing::warn!("shadow_mesh_policy summary (first 40k draws): {}", parts.join("; "));
@@ -5920,7 +5971,7 @@ impl State {
         {
             return true;
         }
-        if self.skip_shadow_mesh() {
+        if self.skip_shadow_mesh(&run) {
             return true;
         }
         let Some(emul) = p.mesh_emul.as_deref() else { return false };
@@ -6061,7 +6112,22 @@ impl State {
                 // compute clamps its writes to it and drops what does not
                 // fit); an oversized request clamps to the ring and wraps,
                 // isolating as the full-ring slice it then is.
-                let groups = crate::mesh_emul::indirect_groups().saturating_mul(max.max(1));
+                let per_record = if let Some((_tw, _th, _sl, cascade_idx, sun_atlas, _, _, _)) =
+                    self.shadow_pass_info()
+                {
+                    let is_far_sun = sun_atlas && cascade_idx >= 2;
+                    if is_far_sun {
+                        crate::mesh_emul::shadow_far_indirect_groups()
+                            .or_else(crate::mesh_emul::shadow_indirect_groups)
+                            .unwrap_or_else(crate::mesh_emul::indirect_groups)
+                    } else {
+                        crate::mesh_emul::shadow_indirect_groups()
+                            .unwrap_or_else(crate::mesh_emul::indirect_groups)
+                    }
+                } else {
+                    crate::mesh_emul::indirect_groups()
+                };
+                let groups = per_record.saturating_mul(max.max(1));
                 // `LARP_MESH_EMU_MEMO`: the same indirect execution (same
                 // records, same offset, same signature/count) whose bind is
                 // otherwise identical already ran in this batch; replay that
@@ -9008,7 +9074,7 @@ mod mesh_batch_tests {
 
     #[test]
     fn shadow_mesh_policy_parse() {
-        use ShadowMeshPolicy::{KeepAll, KeepNear, SkipAll, SunNear};
+        use ShadowMeshPolicy::{KeepAll, KeepNear, SkipAll, SmartNear, SunNear};
         assert_eq!(ShadowMeshPolicy::parse(""), KeepAll);
         assert_eq!(ShadowMeshPolicy::parse("0"), KeepAll);
         assert_eq!(ShadowMeshPolicy::parse("off"), KeepAll);
@@ -9021,6 +9087,16 @@ mod mesh_batch_tests {
         assert_eq!(ShadowMeshPolicy::parse("far"), KeepNear(2));
         assert_eq!(ShadowMeshPolicy::parse("near"), KeepNear(2));
         assert_eq!(ShadowMeshPolicy::parse("smart"), KeepNear(2));
+        assert_eq!(
+            ShadowMeshPolicy::parse("smart3"),
+            SmartNear { keep: 2, min_groups: SMART3_DEFAULT_MIN_GROUPS }
+        );
+        assert_eq!(
+            ShadowMeshPolicy::parse("SMART3=32"),
+            SmartNear { keep: 2, min_groups: 32 }
+        );
+        assert_eq!(ShadowMeshPolicy::parse("smart3=0"), KeepNear(3));
+        assert_eq!(ShadowMeshPolicy::parse("smart3=bad"), KeepAll);
         assert_eq!(ShadowMeshPolicy::parse("keep=1"), KeepNear(1));
         assert_eq!(ShadowMeshPolicy::parse("near=3"), KeepNear(3));
         // `keep=0` is an explicit "drop every cascade" (unlike bare `0`).

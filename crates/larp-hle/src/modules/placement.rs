@@ -324,6 +324,45 @@ fn flush_denormals() -> bool {
     })
 }
 
+/// Processors NOT in [`bound_to`] (e.g. secondary CCD / E-cores) so heavy
+/// background workers like DirectStorage decompression can run without
+/// preempting title render/update threads.
+pub fn background_cores() -> Option<usize> {
+    static BG: OnceLock<Option<usize>> = OnceLock::new();
+    *BG.get_or_init(|| {
+        let enabled = std::env::var("LARP_DSTORAGE_PIN_BG")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if !enabled {
+            return None;
+        }
+        let title_mask = bound_to()?;
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return None;
+        }
+        let bg = allowed & !title_mask;
+        if bg == 0 {
+            return None;
+        }
+        tracing::info!(
+            bg = listed(bg as u64),
+            title = listed(title_mask as u64),
+            "thread placement: background workers isolated to non-title cores (LARP_DSTORAGE_PIN_BG=1)"
+        );
+        Some(bg)
+    })
+}
+
+/// Pins the calling background worker thread (e.g. DirectStorage) to [`background_cores`].
+pub fn background_thread() -> bool {
+    let Some(mask) = background_cores() else { return false };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    set(current_thread(), mask) != 0
+}
+
 /// Binds the calling thread, one that runs title code, where the title's
 /// threads run (the module's text). Called first by such a thread.
 pub fn title_thread() {

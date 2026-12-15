@@ -30,8 +30,10 @@ const MIN_RING_MB: u64 = 32;
 const MAX_RING_MB: u64 = 1536;
 const ALIGNMENT_BYTES: u64 = 64 * 1024;
 const SLICE_ALIGN_BYTES: u64 = 16;
-const VERTEX_SHARE_NUM: u64 = 4;
-const VERTEX_SHARE_DEN: u64 = 5;
+const DEFAULT_VERTEX_SHARE_PCT: u64 = 85;
+const LEGACY_VERTEX_SHARE_PCT: u64 = 80;
+const MIN_VERTEX_SHARE_PCT: u64 = 50;
+const MAX_VERTEX_SHARE_PCT: u64 = 92;
 const SLOTS: u32 = 8192;
 pub(crate) const BANKS: usize = 2;
 const SLOTS_PER_BANK: u32 = SLOTS / (BANKS as u32); // 4096 slots per bank (8192 total)
@@ -73,6 +75,57 @@ pub(crate) fn indirect_groups() -> u32 {
             .and_then(|s| s.trim().parse::<u32>().ok())
             .filter(|g| *g > 0)
             .unwrap_or(INDIRECT_GROUPS_DEFAULT)
+    })
+}
+
+/// Optional separate per-record group cap for depth-only shadow-map indirect
+/// mesh dispatches (`LARP_SHADOW_INDIRECT_GROUPS`). Keeps main/color/water
+/// passes at full `indirect_groups()` (e.g. 512) while cutting shadow-pass
+/// ring reservation and wrap frequency by ~4x (e.g. 128).
+pub(crate) fn shadow_indirect_groups_for(value: Option<&str>) -> Option<u32> {
+    value
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|g| *g > 0)
+}
+
+pub(crate) fn shadow_indirect_groups() -> Option<u32> {
+    static GROUPS: OnceLock<Option<u32>> = OnceLock::new();
+    *GROUPS.get_or_init(|| {
+        let cap = shadow_indirect_groups_for(
+            std::env::var("LARP_SHADOW_INDIRECT_GROUPS").ok().as_deref(),
+        );
+        if let Some(g) = cap {
+            tracing::info!(
+                groups = g,
+                "mesh-emul shadow indirect group cap enabled (LARP_SHADOW_INDIRECT_GROUPS)"
+            );
+        }
+        cap
+    })
+}
+
+/// Optional tighter per-record group cap for far sun-shadow cascades (>= 2)
+/// and small local-light shadow arrays (`LARP_SHADOW_FAR_INDIRECT_GROUPS`).
+/// Cuts ring reservation and wrap frequency on the ~74% of shadow draws that
+/// target distant cascades or 256x256 local lights while keeping near cascades
+/// (0 and 1) at full `LARP_SHADOW_INDIRECT_GROUPS`.
+pub(crate) fn shadow_far_indirect_groups_for(value: Option<&str>) -> Option<u32> {
+    shadow_indirect_groups_for(value)
+}
+
+pub(crate) fn shadow_far_indirect_groups() -> Option<u32> {
+    static GROUPS: OnceLock<Option<u32>> = OnceLock::new();
+    *GROUPS.get_or_init(|| {
+        let cap = shadow_far_indirect_groups_for(
+            std::env::var("LARP_SHADOW_FAR_INDIRECT_GROUPS").ok().as_deref(),
+        );
+        if let Some(g) = cap {
+            tracing::info!(
+                groups = g,
+                "mesh-emul far-shadow indirect group cap enabled (LARP_SHADOW_FAR_INDIRECT_GROUPS)"
+            );
+        }
+        cap
     })
 }
 
@@ -449,6 +502,7 @@ static ALLOC_RESERVE_BYTES: AtomicU64 = AtomicU64::new(0);
 static ALLOC_SAID_DIRECT: AtomicU64 = AtomicU64::new(0);
 static ALLOC_SAID_INDIRECT: AtomicU64 = AtomicU64::new(0);
 static ALLOC_SAID_RESERVE: AtomicU64 = AtomicU64::new(0);
+static RING_SAID_FRAME: AtomicU64 = AtomicU64::new(0);
 
 /// Records direct vs indirect allocation counts and reserved vertex+index bytes.
 pub(crate) fn note_alloc(indirect: bool, vertex_bytes: u64, index_bytes: u64) {
@@ -505,6 +559,11 @@ pub(crate) fn note_flush(draws: u64, reason: FlushReason) {
     let w_ind = cur_ind.saturating_sub(ALLOC_SAID_INDIRECT.swap(cur_ind, Ordering::Relaxed));
     let w_res = cur_res.saturating_sub(ALLOC_SAID_RESERVE.swap(cur_res, Ordering::Relaxed));
     let avg_res_kb = w_res.checked_div((w_dir + w_ind).max(1) * 1024).unwrap_or(0);
+    let cur_frame = crate::frame::current();
+    let prev_frame = RING_SAID_FRAME.swap(cur_frame, Ordering::Relaxed);
+    let w_frames = cur_frame.saturating_sub(prev_frame).max(1);
+    let f_div = w_frames as f64;
+    let window_nonwrap = window_flushes.saturating_sub(r[FlushReason::Wrap as usize]);
     let avg = |draws: u64, flushes: u64| {
         if flushes > 0 {
             draws as f64 / flushes as f64
@@ -514,8 +573,9 @@ pub(crate) fn note_flush(draws: u64, reason: FlushReason) {
     };
     tracing::warn!(
         "mesh-emul ring: wraps={} (vertex={} index={} slots={}) flushes={} draws={} \
-         (avg {:.1} draws/flush; window {} draws / {} flushes = {:.1}, {} wraps) epochs={} \
-         shared={} (window epochs={} blockresets={} copy_kb={} barriers={}) tight={} keep_slots={} \
+         (avg {:.1} draws/flush; window {} draws / {} flushes = {:.1}, {} wraps) \
+         per_frame(frames={} draws={:.0} flushes={:.1} wraps={:.1} nonwrap={:.1} barriers={:.0}) \
+         epochs={} shared={} (window epochs={} blockresets={} copy_kb={} barriers={}) tight={} keep_slots={} \
          reasons(wrap={} ps={} max={} heap={} rtv={} fixed={} draw={} disp={} list={}) \
          alloc(dir={} ind={} avg_res_kb={})",
         wraps,
@@ -529,6 +589,12 @@ pub(crate) fn note_flush(draws: u64, reason: FlushReason) {
         window_flushes,
         avg(window_draws, window_flushes),
         window_wraps,
+        w_frames,
+        window_draws as f64 / f_div,
+        window_flushes as f64 / f_div,
+        window_wraps as f64 / f_div,
+        window_nonwrap as f64 / f_div,
+        window_barriers as f64 / f_div,
         epochs,
         epoch_share_enabled(),
         window_epochs,
@@ -927,12 +993,36 @@ pub(crate) struct MeshEmulBudget {
     pub(crate) total_bytes: u64,
 }
 
+/// Optional percentage of the mesh-emul ring reserved for the vertex partition
+/// (`LARP_MESH_EMUL_VERTEX_PCT`, clamped to `50..=92`, default `85`).
+/// Field telemetry on GTX 1080 Ti shows ~89% of all ring wraps hit the vertex
+/// partition while index wraps are ~11%, so 85/15 reduces vertex wraps without
+/// starving the index partition at >=768 MiB ring sizes.
+pub(crate) fn vertex_share_pct() -> u64 {
+    static PCT: OnceLock<u64> = OnceLock::new();
+    *PCT.get_or_init(|| {
+        std::env::var("LARP_MESH_EMUL_VERTEX_PCT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|p| p.clamp(MIN_VERTEX_SHARE_PCT, MAX_VERTEX_SHARE_PCT))
+            .unwrap_or(DEFAULT_VERTEX_SHARE_PCT)
+    })
+}
+
 impl MeshEmulBudget {
-    /// Computes 64 KiB-aligned unified ring UAV buffer sizes from `mb` MiB.
+    /// Computes 64 KiB-aligned unified ring UAV buffer sizes from `mb` MiB
+    /// using the legacy 80/20 vertex/index partition.
     pub(crate) fn from_mb(mb: u64) -> Self {
+        Self::from_mb_with_vertex_pct(mb, LEGACY_VERTEX_SHARE_PCT)
+    }
+
+    /// Computes 64 KiB-aligned unified ring UAV buffer sizes from `mb` MiB
+    /// with `vertex_pct` (clamped to `50..=92`) assigned to the vertex partition.
+    pub(crate) fn from_mb_with_vertex_pct(mb: u64, vertex_pct: u64) -> Self {
         let clamped_mb = mb.clamp(MIN_RING_MB, MAX_RING_MB);
+        let pct = vertex_pct.clamp(MIN_VERTEX_SHARE_PCT, MAX_VERTEX_SHARE_PCT);
         let ring_bytes = clamped_mb << 20;
-        let vertex_bytes = ((ring_bytes * VERTEX_SHARE_NUM) / VERTEX_SHARE_DEN)
+        let vertex_bytes = ((ring_bytes * pct) / 100)
             .max(ALIGNMENT_BYTES)
             .next_multiple_of(ALIGNMENT_BYTES);
         let index_bytes = ring_bytes
@@ -990,16 +1080,22 @@ impl MeshEmulBudget {
         Self::from_mb(mb)
     }
 
-    /// Reads optional `LARP_MESH_EMUL_RING_MB` override or falls back to budget-scaled default.
+    /// Reads optional `LARP_MESH_EMUL_RING_MB` and `LARP_MESH_EMUL_VERTEX_PCT`
+    /// overrides or falls back to budget-scaled defaults.
     pub(crate) fn from_env() -> Self {
+        let pct = vertex_share_pct();
         if let Some(mb) = std::env::var("LARP_MESH_EMUL_RING_MB")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
         {
-            return Self::from_mb(mb);
+            return Self::from_mb_with_vertex_pct(mb, pct);
         }
         let card_budget = crate::cardmem::figures().map(|f| f.budget);
-        Self::default_for_budget(card_budget)
+        let mb = match card_budget {
+            Some(b) if b <= LOW_VRAM_BUDGET_BYTES => LOW_VRAM_RING_MB,
+            _ => HIGH_VRAM_RING_MB,
+        };
+        Self::from_mb_with_vertex_pct(mb, pct)
     }
 }
 
@@ -1381,6 +1477,7 @@ impl MeshEmulRing {
                 banks = BANKS,
                 bank_vertex_mb = bank_budget.vertex_bytes >> 20,
                 bank_index_mb = bank_budget.index_bytes >> 20,
+                vertex_pct = vertex_share_pct(),
                 slots_per_bank = SLOTS_PER_BANK,
                 chunk_slots = CHUNK_SLOTS,
                 "mesh emulation: double-buffered ping-pong VRAM ring allocated"
@@ -2011,11 +2108,15 @@ mod tests {
 
     #[test]
     fn budget_scales_for_vram_and_aligns_to_64kib() {
-        let low_card = MeshEmulBudget::default_for_budget(Some(10 << 30));
+        let low_card = MeshEmulBudget::default_for_budget(Some(8 << 30));
         assert_eq!(low_card.vertex_bytes, 64 << 20);
         assert_eq!(low_card.index_bytes, 16 << 20);
         assert_eq!(low_card.args_bytes, 512 << 10);
         assert_eq!(low_card.counters_bytes, 128 << 10);
+
+        let mid_card = MeshEmulBudget::default_for_budget(Some(10 << 30));
+        assert_eq!(mid_card.vertex_bytes, 128 << 20);
+        assert_eq!(mid_card.index_bytes, 32 << 20);
 
         let high_card = MeshEmulBudget::default_for_budget(Some(24 << 30));
         assert_eq!(high_card.vertex_bytes, 128 << 20);
@@ -2030,6 +2131,42 @@ mod tests {
 
         let clamped_high = MeshEmulBudget::from_mb(4096);
         assert!(clamped_high.vertex_bytes + clamped_high.index_bytes <= (MAX_RING_MB << 20) + ALIGNMENT_BYTES);
+    }
+
+    #[test]
+    fn budget_vertex_share_pct_scales_and_clamps_cleanly() {
+        let b85 = MeshEmulBudget::from_mb_with_vertex_pct(1024, 85).per_bank();
+        assert_eq!(b85.vertex_bytes % ALIGNMENT_BYTES, 0);
+        assert_eq!(b85.index_bytes % ALIGNMENT_BYTES, 0);
+        // 512 MiB * 85% = 435.2 MiB vertex, ~76.8 MiB index
+        assert!(b85.vertex_bytes >= 435 << 20);
+        assert!(b85.index_bytes >= 76 << 20);
+
+        let low = MeshEmulBudget::from_mb_with_vertex_pct(100, 10);
+        assert_eq!(low.vertex_bytes, 50 << 20);
+        assert_eq!(low.index_bytes, 50 << 20);
+
+        let high = MeshEmulBudget::from_mb_with_vertex_pct(100, 99);
+        assert_eq!(high.vertex_bytes, 92 << 20);
+        assert_eq!(high.index_bytes, 8 << 20);
+    }
+
+    #[test]
+    fn shadow_indirect_groups_parses_positive_or_none() {
+        assert_eq!(shadow_indirect_groups_for(None), None);
+        assert_eq!(shadow_indirect_groups_for(Some("")), None);
+        assert_eq!(shadow_indirect_groups_for(Some("0")), None);
+        assert_eq!(shadow_indirect_groups_for(Some("abc")), None);
+        assert_eq!(shadow_indirect_groups_for(Some(" 128 ")), Some(128));
+    }
+
+    #[test]
+    fn shadow_far_indirect_groups_parses_positive_or_none() {
+        assert_eq!(shadow_far_indirect_groups_for(None), None);
+        assert_eq!(shadow_far_indirect_groups_for(Some("")), None);
+        assert_eq!(shadow_far_indirect_groups_for(Some("0")), None);
+        assert_eq!(shadow_far_indirect_groups_for(Some("bad")), None);
+        assert_eq!(shadow_far_indirect_groups_for(Some(" 64 ")), Some(64));
     }
 
     #[test]

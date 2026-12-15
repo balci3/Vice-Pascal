@@ -203,4 +203,7 @@ pub use watch::{
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
 
+pub use host::{
+    hitch_active, note_dstorage_enqueued, note_dstorage_finished, note_dstorage_phase, note_dstorage_refused,
+};
 pub mod hud_layout;
