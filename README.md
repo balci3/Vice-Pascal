@@ -31,6 +31,22 @@ A modified version of **Victory / larp**, a D3D12 compatibility layer that runs 
 
 ---
 
+## FPS Benchmarks (GTX 1080 Ti / GP102, 11 GB)
+
+Measured on **18 December 2026** across four sessions (142 minutes total, 860 samples) with **Frame Generation OFF**, `1664×936` output (`FSR Quality 0.667`, internal `1104×624`), `30 FPS` cap, `smart3` shadows, and `stream_budget = 2400–3000`:
+
+| Scene / Load | Median FPS | Avg FPS | Frame Time | Notes |
+|---|---:|---:|---:|---|
+| **Overall (C+D Combined, 860 samples)** | **20.4 FPS** | **21.2 FPS** | **47.2 ms** | `p95: 30.0 FPS` (cap), `min: 13.2`, `max: 30.8` |
+| **Dense Outdoor / Traffic (6k–8k draws)** | **18–20 FPS** | — | **50–56 ms** | Street / intersection with vehicles & shadows |
+| **Standard Outdoor / Storefront (4k–5k draws)** | **22–23 FPS** | — | **43–46 ms** | Verified in F9 overlay (`4480–4489` draws) |
+| **Light Scenes / Interiors (<2k draws)** | **28.9 FPS** | — | **33–35 ms** | Hits the `30 FPS` cap |
+
+- **Memory Footprint:** `VRAM ~6.6–7.8 / 8.2–10.3 GB`, `Process RAM ~10.7–11.1 GB`, `Shared RAM ~1.0–1.1 GB`.
+- **Hitches:** Zero `500 ms+` streaming hitches during gameplay; rare `154–211 ms` region transitions.
+
+---
+
 ## What's New in v2.13.1 (Measured on GTX 1080 Ti)
 
 | Improvement | Technical Change | Measured Impact |
