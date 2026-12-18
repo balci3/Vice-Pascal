@@ -45,6 +45,14 @@ Measured on **18 December 2026** across four sessions (142 minutes total, 860 sa
 - **Memory Footprint:** `VRAM ~6.6–7.8 / 8.2–10.3 GB`, `Process RAM ~10.7–11.1 GB`, `Shared RAM ~1.0–1.1 GB`.
 - **Hitches:** Zero `500 ms+` streaming hitches during gameplay; rare `154–211 ms` region transitions.
 
+| Dense Outdoor / Truck (18 FPS · 54.2 ms) | Storefront (22 FPS · 46.1 ms) |
+|---|---|
+| ![Truck 18 FPS](docs/screenshots/bench_truck_18fps.jpg) | ![Storefront 22 FPS](docs/screenshots/bench_storefront_22fps.jpg) |
+
+| Street / Traffic (18 FPS · 56.1 ms) | Storefront (23 FPS · 43.0 ms) |
+|---|---|
+| ![Traffic 18 FPS](docs/screenshots/bench_traffic_18fps.jpg) | ![Storefront 23 FPS](docs/screenshots/bench_storefront_23fps.jpg) |
+
 ---
 
 ## What's New in v2.13.1 (Measured on GTX 1080 Ti)
